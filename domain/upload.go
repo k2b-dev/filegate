@@ -15,9 +15,10 @@ import (
 )
 
 var (
-	ErrOffset  = errors.New("upload offset mismatch")
-	ErrBusy    = errors.New("upload busy")
-	ErrDamaged = errors.New("damaged staging record")
+	ErrUploadCapacity = errors.New("upload capacity exhausted")
+	ErrOffset         = errors.New("upload offset mismatch")
+	ErrBusy           = errors.New("upload busy")
+	ErrDamaged        = errors.New("damaged staging record")
 )
 
 type Upload struct {
@@ -48,12 +49,22 @@ type uploads struct {
 	mu       sync.Mutex // membership and reservations only, never covers I/O
 	active   map[string]*pending
 	reserved int64
+	isolated int
+	cleanup  map[string]bool
 }
 
 type pending struct {
 	mu sync.Mutex
 	record
-	removed bool
+	removed   bool
+	needsSync bool
+	reading   sync.Mutex
+	incoming  *incoming
+}
+type incoming struct {
+	confirmed Upload
+	identity  *ExecutionIdentity
+	interrupt func() <-chan struct{}
 }
 
 func (r *Root) Service() *Root {
@@ -72,20 +83,43 @@ func (r *Root) Binding() (string, error) {
 	return fmt.Sprintf("%d:%d:%s", dev, ino, r.Config.Path), nil
 }
 
+// Staging and data are required to share one mount. Its device number
+// may change after a reboot, even when both directories are unchanged.
+func (r *Root) persistentTree() (string, error) {
+	st, err := r.Service().Files.Stat(".")
+	if err != nil {
+		return "", err
+	}
+	_, ino, _, _, _ := r.Files.Identity(st)
+	return fmt.Sprintf("%d:%s", ino, r.Config.Path), nil
+}
+
+func (r *Root) UploadMax() int64 {
+	if r.uploads == nil {
+		return r.MaxBytes
+	}
+	return min(r.MaxBytes, r.uploads.Bytes)
+}
+
+func (r *Root) MaintenanceError() string {
+	u := r.uploads
+	if u == nil {
+		return ""
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.isolated > 0 || len(u.cleanup) > 0 {
+		return fmt.Sprintf("isolated uploads: %d, cleanup pending: %d", u.isolated, len(u.cleanup))
+	}
+	return ""
+}
+
 // Only adopt a directory we initialized ourselves. A pre-existing directory
 // with an unrelated layout must never become the target of startup cleanup.
 func ensurePrivate(f Files) error {
 	dir := strings.TrimSuffix(stage, "/")
 	marker := stage + ".filegate-v8"
-	if err := f.Mkdir(dir, 0700); err == nil {
-		m, err := f.Open(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		if err = errors.Join(m.Sync(), m.Close(), f.Sync(dir), f.Sync(".filegate/.")); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrExist) {
+	if err := f.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	st, err := f.Stat(dir)
@@ -93,10 +127,25 @@ func ensurePrivate(f Files) error {
 		return err
 	}
 	_, _, uid, _, _ := f.Identity(st)
-	if !st.IsDir() || st.Mode().Perm() != 0700 || uid != uint32(os.Geteuid()) {
+	if !st.IsDir() || UnixMode(st.Mode()) != 0700 || uid != uint32(os.Geteuid()) {
 		return os.ErrPermission
 	}
 	m, err := f.Stat(marker)
+	if errors.Is(err, os.ErrNotExist) {
+		d, e := f.Open(dir, os.O_RDONLY, 0)
+		if e != nil {
+			return e
+		}
+		defer d.Close()
+		if _, e = d.Readdirnames(1); e != io.EOF {
+			return ErrDamaged
+		}
+		markerFile, e := f.Open(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if e != nil {
+			return e
+		}
+		return errors.Join(markerFile.Sync(), markerFile.Close(), d.Sync(), f.Sync(".filegate/."))
+	}
 	if err != nil || !m.Mode().IsRegular() || m.Size() != 0 {
 		return ErrDamaged
 	}
@@ -105,7 +154,7 @@ func ensurePrivate(f Files) error {
 
 // Remove only known, private work files. Unknown children prevent rmdir.
 func removeUpload(f Files, dir string) error {
-	for _, part := range []string{"/data/item", "/data", "/pending", "/record", ""} {
+	for _, part := range []string{"/record", "/pending", "/data/item", "/data", ""} {
 		if err := f.Remove(dir + part); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -129,7 +178,7 @@ func (r *Root) Start(limits UploadLimits, now func() time.Time) error {
 		if limits.Bytes <= 0 || limits.Lifetime <= 0 {
 			return ErrInvalid
 		}
-		r.uploads = &uploads{UploadLimits: limits, now: now, active: make(map[string]*pending)}
+		r.uploads = &uploads{UploadLimits: limits, now: now, active: make(map[string]*pending), cleanup: make(map[string]bool)}
 	}
 	dir, err := r.Files.Open(stage+".", os.O_RDONLY, 0)
 	if err != nil {
@@ -172,7 +221,7 @@ func (r *Root) Start(limits UploadLimits, now func() time.Time) error {
 			}
 			if r.uploads != nil {
 				if err := r.restoreUpload(id); err != nil {
-					return fmt.Errorf("restore upload %s: %w", id, err)
+					r.uploads.isolated++
 				}
 			}
 		}
@@ -198,7 +247,7 @@ func (r *Root) restoreUpload(id string) error {
 	if d.Decode(&rec) != nil || d.Decode(&struct{}{}) != io.EOF || rec.ID != id || rec.Offset < 0 || rec.Size < rec.Offset || rec.Expires.IsZero() || rec.Options.Overwrite {
 		return ErrDamaged
 	}
-	bind, err := r.Binding()
+	bind, err := r.persistentTree()
 	if err != nil {
 		return err
 	}
@@ -235,18 +284,21 @@ func (r *Root) restoreUpload(id string) error {
 			return err
 		}
 	}
-	p, err := r.uploads.reserve(rec)
+	p, err := r.uploads.reserve(rec, true)
 	if err == nil {
 		p.mu.Unlock()
 	}
 	return err
 }
 
-func (u *uploads) reserve(rec record) (*pending, error) {
+func (u *uploads) reserve(rec record, restore bool) (*pending, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if len(u.active) >= u.Count || rec.Size > u.Bytes-u.reserved {
-		return nil, ErrLimit
+	if !restore && (len(u.active) >= u.Count || rec.Size > u.Bytes-u.reserved) {
+		return nil, ErrUploadCapacity
+	}
+	if rec.Size > 1<<63-1-u.reserved {
+		return nil, ErrDamaged
 	}
 	if u.active[rec.ID] != nil {
 		return nil, ErrConflict
@@ -290,7 +342,7 @@ func (r *Root) CreateUpload(path string, size int64, o WriteOptions) (Upload, er
 	if u == nil {
 		return Upload{}, ErrDisabled
 	}
-	if size < 0 || size > r.MaxBytes {
+	if size < 0 || size > r.UploadMax() {
 		return Upload{}, ErrLimit
 	}
 	path, err := r.WriteTarget(path, o)
@@ -300,12 +352,18 @@ func (r *Root) CreateUpload(path string, size int64, o WriteOptions) (Upload, er
 	if o.Overwrite {
 		return Upload{}, ErrInvalid
 	}
-	bind, err := r.Binding()
+	bind, err := r.persistentTree()
 	if err != nil {
 		return Upload{}, err
 	}
 	rec := record{Upload: Upload{ID: newID(), Size: size, Expires: u.now().Add(u.Lifetime).UTC()}, Tree: bind, Path: []byte(path), Identity: r.Execution(), Options: o}
-	p, err := u.reserve(rec)
+	p, err := u.reserve(rec, false)
+	if errors.Is(err, ErrUploadCapacity) {
+		if err = r.Service().Cleanup(); err != nil {
+			return Upload{}, err
+		}
+		p, err = u.reserve(rec, false)
+	}
 	if err != nil {
 		return Upload{}, err
 	}
@@ -353,7 +411,7 @@ func (r *Root) CreateUpload(path string, size int64, o WriteOptions) (Upload, er
 	return rec.Upload, nil
 }
 
-func (r *Root) acquire(id string) (*pending, error) {
+func (r *Root) lookup(id string) (*pending, error) {
 	u := r.uploads
 	if u == nil {
 		return nil, ErrDisabled
@@ -364,10 +422,17 @@ func (r *Root) acquire(id string) (*pending, error) {
 	if p == nil {
 		return nil, os.ErrNotExist
 	}
+	return p, nil
+}
+func (r *Root) acquire(id string) (*pending, error) {
+	p, err := r.lookup(id)
+	if err != nil {
+		return nil, err
+	}
 	if !p.mu.TryLock() {
 		return nil, ErrBusy
 	}
-	if p.removed || !p.Expires.After(u.now()) {
+	if p.removed || !p.Expires.After(r.uploads.now()) {
 		p.mu.Unlock()
 		return nil, os.ErrNotExist
 	}
@@ -375,16 +440,70 @@ func (r *Root) acquire(id string) (*pending, error) {
 		p.mu.Unlock()
 		return nil, os.ErrPermission
 	}
+	if p.needsSync {
+		if err := r.Service().Files.Sync(uploadDir(id)); err != nil {
+			p.mu.Unlock()
+			return nil, ErrUncertain
+		}
+		p.needsSync = false
+	}
 	return p, nil
 }
 
 func (r *Root) Upload(id string) (Upload, error) {
-	p, err := r.acquire(id)
+	p, err := r.lookup(id)
+	if err != nil {
+		return Upload{}, err
+	}
+	p.reading.Lock()
+	in := p.incoming
+	p.reading.Unlock()
+	if in != nil {
+		if !sameExecution(r.execution, in.identity) {
+			return Upload{}, os.ErrPermission
+		}
+		if !in.confirmed.Expires.After(r.uploads.now()) {
+			return Upload{}, os.ErrNotExist
+		}
+		return in.confirmed, nil
+	}
+	p, err = r.acquire(id)
 	if err != nil {
 		return Upload{}, err
 	}
 	defer p.mu.Unlock()
 	return p.Upload, nil
+}
+
+// InterruptReceive only interrupts a body read. HEAD, disk sync and
+// publication never cancel a writer. A nil offset is an explicit abort.
+func (r *Root) InterruptReceive(ctx context.Context, id string, offset *int64) error {
+	p, err := r.lookup(id)
+	if err != nil {
+		return err
+	}
+	p.reading.Lock()
+	in := p.incoming
+	if in == nil || in.interrupt == nil {
+		p.reading.Unlock()
+		return nil
+	}
+	if !sameExecution(r.execution, in.identity) {
+		p.reading.Unlock()
+		return os.ErrPermission
+	}
+	if offset != nil && *offset != in.confirmed.Offset {
+		p.reading.Unlock()
+		return ErrOffset
+	}
+	done := in.interrupt()
+	p.reading.Unlock()
+	select {
+	case <-ctx.Done():
+		return ErrBusy
+	case <-done:
+		return nil
+	}
 }
 
 func (r *Root) Append(ctx context.Context, id string, offset, length int64, reader io.Reader) (Upload, error) {
@@ -419,18 +538,30 @@ func (r *Root) Append(ctx context.Context, id string, offset, length int64, read
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
 		return p.Upload, err
 	}
-	body := contextReader{ctx, reader}
-	n, err := io.Copy(f, io.LimitReader(body, p.Size-offset))
-	if err == nil && length < 0 && n == p.Size-offset {
-		var extra [1]byte
-		count, e := io.ReadFull(body, extra[:])
-		if count != 0 {
-			return p.Upload, ErrLimit
-		}
-		if e != io.EOF {
-			return p.Upload, e
-		}
+	in := &incoming{confirmed: p.Upload, identity: p.Identity}
+	if b, ok := reader.(interface{ Interrupt() <-chan struct{} }); ok {
+		in.interrupt = b.Interrupt
 	}
+	p.reading.Lock()
+	p.incoming = in
+	p.reading.Unlock()
+
+	n, err := func() (int64, error) {
+		defer func() { p.reading.Lock(); p.incoming = nil; p.reading.Unlock() }()
+		body := contextReader{ctx, reader}
+		n, err := io.Copy(f, io.LimitReader(body, p.Size-offset))
+		if err == nil && length < 0 && n == p.Size-offset {
+			var extra [1]byte
+			count, e := io.ReadFull(body, extra[:])
+			if count != 0 {
+				return 0, ErrLimit
+			}
+			if e != io.EOF {
+				return 0, e
+			}
+		}
+		return n, err
+	}()
 	if err != nil {
 		return p.Upload, err
 	}
@@ -449,6 +580,7 @@ func (r *Root) Append(ctx context.Context, id string, offset, length int64, read
 	err = r.save(rec)
 	if err == nil || errors.Is(err, ErrUncertain) {
 		p.record = rec
+		p.needsSync = err != nil
 	}
 	return p.Upload, err
 }
@@ -492,9 +624,7 @@ func (r *Root) CommitUpload(id string) (Node, error) {
 		return Node{}, err
 	}
 	r.uploads.forget(p)
-	if err = removeUpload(r.Files, uploadDir(id)); err != nil {
-		return Node{}, fmt.Errorf("%w: %v", ErrUncertain, err)
-	}
+	_ = r.Service().discard(id) // Publication and both directory syncs succeeded.
 	return n, nil
 }
 
@@ -504,11 +634,25 @@ func (r *Root) AbortUpload(id string) error {
 		return err
 	}
 	defer p.mu.Unlock()
-	if err = removeUpload(r.Files, uploadDir(id)); err != nil {
-		return err
-	}
 	r.uploads.forget(p)
+	if err = r.Service().discard(id); err != nil {
+		return ErrUncertain
+	}
 	return nil
+}
+
+// Only work already detached from the active map may be retried.
+func (r *Root) discard(id string) error {
+	err := removeUpload(r.Files, uploadDir(id))
+	u := r.uploads
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if err != nil {
+		u.cleanup[id] = true
+	} else {
+		delete(u.cleanup, id)
+	}
+	return err
 }
 
 func (r *Root) Cleanup() error {
@@ -521,13 +665,25 @@ func (r *Root) Cleanup() error {
 	for _, p := range u.active {
 		list = append(list, p)
 	}
+	retry := make([]string, 0, len(u.cleanup))
+	for id, ready := range u.cleanup {
+		if ready {
+			retry = append(retry, id)
+			u.cleanup[id] = false
+		}
+	}
 	u.mu.Unlock()
 	var result error
+	for _, id := range retry {
+		if err := r.discard(id); err != nil {
+			result = err
+		}
+	}
 	for _, p := range list {
 		if !p.mu.TryLock() {
 			continue
 		}
-		if !p.removed && !p.Expires.After(u.now()) {
+		if !p.removed && !p.Expires.After(r.uploads.now()) {
 			if err := removeUpload(r.Files, uploadDir(p.ID)); err != nil {
 				result = err
 			} else {

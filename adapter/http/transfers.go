@@ -1,6 +1,7 @@
 package httpadapter
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -141,6 +142,11 @@ func (h *Handler) transfers(w http.ResponseWriter, r *http.Request, root *domain
 		}
 		send(w, 200, u)
 	case "DELETE ":
+		ctx, cancel := context.WithTimeout(r.Context(), h.opts.Limits.Takeover)
+		defer cancel()
+		if err := root.InterruptReceive(ctx, id, nil); err != nil {
+			return err
+		}
 		if err := root.AbortUpload(id); err != nil {
 			return err
 		}
@@ -179,6 +185,9 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 		return domain.ErrInvalid
 	}
 	g, err := h.verify(strings.TrimPrefix(r.URL.Path, "/v1/direct/"), r.Method == "OPTIONS" && len(r.Header.Values("X-HTTP-Method-Override")) == 0)
+	if g.Method == "PATCH" && r.Method != "OPTIONS" {
+		w.Header().Set("Tus-Resumable", "1.0.0")
+	}
 	if err != nil {
 		return err
 	}
@@ -197,7 +206,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 		if r.Method == "OPTIONS" || !versionOK {
 			w.Header().Set("Tus-Version", "1.0.0")
 			w.Header().Set("Tus-Extension", "expiration")
-			w.Header().Set("Tus-Max-Size", strconv.FormatInt(h.root.MaxBytes, 10))
+			w.Header().Set("Tus-Max-Size", strconv.FormatInt(h.root.UploadMax(), 10))
 		}
 		if r.Method != "OPTIONS" {
 			w.Header().Set("Tus-Resumable", "1.0.0")
@@ -213,6 +222,11 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != g.Method && !(r.Method == "HEAD" && (tus || g.Method == "GET")) {
 		return failure{403, "operation_not_allowed"}
 	}
+	release, err := h.admit(g.Method + " /v1/content")
+	if err != nil {
+		return err
+	}
+	defer release()
 	root, close, err := h.root.WithExecution(r.Context(), g.Actor)
 	if err != nil {
 		return err
@@ -252,11 +266,25 @@ func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root *domain.Root,
 	if err != nil {
 		return domain.ErrInvalid
 	}
+	pos := int64(offset)
+	if pos != u.Offset {
+		return domain.ErrOffset
+	}
+	if r.ContentLength > u.Size-pos {
+		return domain.ErrLimit
+	}
+	if r.ContentLength != 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), h.opts.Limits.Takeover)
+		defer cancel()
+		if err = root.InterruptReceive(ctx, id, &pos); err != nil {
+			return err
+		}
+	}
 	if err = take(h.uploads, "upload"); err != nil {
 		return err
 	}
-	defer func() { <-h.uploads }()
 	body, done := h.body(w, r)
+	defer func() { <-h.uploads; close(body.(*progressReader).stopped) }()
 	defer done()
 	u, err = root.Append(r.Context(), id, int64(offset), r.ContentLength, body)
 	if err != nil {

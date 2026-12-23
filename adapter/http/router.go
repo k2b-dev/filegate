@@ -22,23 +22,27 @@ import (
 )
 
 type Limits struct {
-	JSONBytes    int64         `yaml:"json_bytes"`
-	Uploads      int           `yaml:"uploads"`
-	Downloads    int           `yaml:"downloads"`
-	Scans        int           `yaml:"scans"`
-	MaxPage      int           `yaml:"max_page"`
-	Page         int           `yaml:"page"`
-	SearchHits   int           `yaml:"search_hits"`
-	ScanTime     time.Duration `yaml:"scan_time"`
-	TransferIdle time.Duration `yaml:"transfer_idle"`
-	RetryAfter   int           `yaml:"retry_after"`
-	Lease        time.Duration `yaml:"lease"`
-	MaxLease     time.Duration `yaml:"max_lease"`
+	JSONBytes     int64         `yaml:"json_bytes"`
+	Uploads       int           `yaml:"uploads"`
+	Downloads     int           `yaml:"downloads"`
+	Mutations     int           `yaml:"mutations"`
+	MutationTime  time.Duration `yaml:"mutation_time"`
+	StreamEntries int           `yaml:"stream_entries"`
+	Takeover      time.Duration `yaml:"takeover_timeout"`
+	Scans         int           `yaml:"scans"`
+	MaxPage       int           `yaml:"max_page"`
+	Page          int           `yaml:"page"`
+	SearchHits    int           `yaml:"search_hits"`
+	ScanTime      time.Duration `yaml:"scan_time"`
+	TransferIdle  time.Duration `yaml:"transfer_idle"`
+	RetryAfter    int           `yaml:"retry_after"`
+	Lease         time.Duration `yaml:"lease"`
+	MaxLease      time.Duration `yaml:"max_lease"`
 }
 
 func Defaults() Limits {
 	return Limits{
-		JSONBytes: 65536, Uploads: 16, Downloads: 64, Scans: 4,
+		JSONBytes: 65536, Uploads: 16, Downloads: 64, Scans: 4, Mutations: 2, MutationTime: time.Hour, StreamEntries: 1000000, Takeover: 2 * time.Second,
 		MaxPage: 1000, Page: 100, SearchHits: 1000, ScanTime: 30 * time.Second,
 		TransferIdle: 5 * time.Minute, RetryAfter: 2, Lease: time.Minute, MaxLease: 5 * time.Minute,
 	}
@@ -53,12 +57,12 @@ type Options struct {
 }
 
 type Handler struct {
-	root                      *domain.Root
-	opts                      Options
-	binding                   string
-	uploads, downloads, scans chan struct{}
-	statusMu                  sync.RWMutex
-	status                    api.System
+	root                                 *domain.Root
+	opts                                 Options
+	binding                              string
+	uploads, downloads, scans, mutations chan struct{}
+	statusMu                             sync.RWMutex
+	status                               api.System
 }
 
 func New(root *domain.Root, o Options) (*Handler, error) {
@@ -73,7 +77,7 @@ func New(root *domain.Root, o Options) (*Handler, error) {
 		return nil, domain.ErrInvalid
 	}
 	l := o.Limits
-	return &Handler{root: root, opts: o, binding: binding, uploads: make(chan struct{}, l.Uploads), downloads: make(chan struct{}, l.Downloads), scans: make(chan struct{}, l.Scans),
+	return &Handler{root: root, opts: o, binding: binding, uploads: make(chan struct{}, l.Uploads), downloads: make(chan struct{}, l.Downloads), scans: make(chan struct{}, l.Scans), mutations: make(chan struct{}, l.Mutations),
 		status: api.System{Version: o.Version, ReadOnly: root.Config.ReadOnly, Execution: root.Config.Execution, Direct: o.PublicURL != "", Tus: o.Tus}}, nil
 }
 
@@ -128,6 +132,14 @@ func classify(err error) failure {
 		return failure{409, "conflict"}
 	case errors.Is(err, domain.ErrLimit), errors.As(err, &big):
 		return failure{413, "limit_exceeded"}
+	case errors.Is(err, domain.ErrUploadCapacity):
+		return failure{503, "upload_capacity"}
+	case errors.Is(err, syscall.EROFS):
+		return failure{403, "read_only"}
+	case errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.EINVAL):
+		return failure{400, "invalid_argument"}
+	case errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.ENOSYS):
+		return failure{501, "unsupported_operation"}
 	case errors.Is(err, domain.ErrExecutionCapacity):
 		return failure{503, "execution_capacity"}
 	case errors.Is(err, domain.ErrACLUnsupported):
@@ -159,6 +171,11 @@ func (h *Handler) decode(w http.ResponseWriter, r *http.Request, target any) err
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	head := w.Header()
+	// Bound even requests rejected before their body is consumed.
+	if r.ContentLength != 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.opts.Limits.TransferIdle))
+	}
+
 	head.Set("Cache-Control", "no-store")
 	head.Set("Referrer-Policy", "no-referrer")
 	head.Set("X-Content-Type-Options", "nosniff")
@@ -171,6 +188,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			head.Set("Access-Control-Allow-Methods", "GET, HEAD, PUT, PATCH, POST, OPTIONS")
 			head.Set("Access-Control-Allow-Headers", "Content-Type, Range, Tus-Resumable, Upload-Offset, X-HTTP-Method-Override")
 			head.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, Retry-After, Tus-Resumable, Upload-Offset, Upload-Length, Upload-Expires, Tus-Version, Tus-Extension, Tus-Max-Size")
+			if r.Method == "OPTIONS" && r.Header.Get("Access-Control-Request-Method") != "" {
+				w.WriteHeader(204)
+				return
+			}
 		}
 	}
 	if r.Method == "GET" && r.URL.Path == "/health" {
@@ -186,6 +207,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = h.backend(w, r)
 	}
 	if err != nil {
+		if r.ProtoMajor == 1 && r.ContentLength != 0 {
+			head.Set("Connection", "close")
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		}
 		f := classify(err)
 		if f.code == 503 || f.code == 423 {
 			head.Set("Retry-After", strconv.Itoa(h.opts.Limits.RetryAfter))
@@ -214,9 +239,17 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 		h.statusMu.RLock()
 		s := h.status
 		h.statusMu.RUnlock()
+		if msg := h.root.MaintenanceError(); msg != "" {
+			s.MaintenanceError = msg
+		}
 		send(w, 200, s)
 		return nil
 	}
+	release, err := h.admit(r.Method + " " + r.URL.Path)
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx := r.Context()
 	// Once admitted, publication can finish even if the caller loses its
 	// connection. This also keeps an identity worker alive through rename.
@@ -231,7 +264,7 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 	if strings.HasPrefix(r.URL.Path, "/v1/uploads") || r.URL.Path == "/v1/downloads/direct" {
 		return h.transfers(w, r, root)
 	}
-	return h.files(w, r, root)
+	return h.files(w, r, root, func() { release(); close() })
 }
 
 func take(slots chan struct{}, name string) error {
@@ -241,4 +274,27 @@ func take(slots chan struct{}, name string) error {
 	default:
 		return failure{503, name + "_capacity"}
 	}
+}
+
+// Reserve capacity before starting a Unix worker. Early release is safe for
+// materialized listings, while streams keep their slot until completion.
+func (h *Handler) admit(route string) (func(), error) {
+	var slots chan struct{}
+	var kind string
+	switch route {
+	case "GET /v1/entries", "GET /v1/search":
+		slots, kind = h.scans, "scan"
+	case "GET /v1/content", "HEAD /v1/content":
+		slots, kind = h.downloads, "download"
+	case "PUT /v1/content":
+		slots, kind = h.uploads, "upload"
+	case "POST /v1/copy", "DELETE /v1/entries":
+		slots, kind = h.mutations, "mutation"
+	default:
+		return func() {}, nil
+	}
+	if err := take(slots, kind); err != nil {
+		return nil, err
+	}
+	return sync.OnceFunc(func() { <-slots }), nil
 }

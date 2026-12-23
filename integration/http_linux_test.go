@@ -307,7 +307,7 @@ func TestUploadStallReleasesSlot(t *testing.T) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	fmt.Fprintf(conn, "PUT /v1/content?path=stall HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer %s\r\nExpect: 100-continue\r\nContent-Length: 10\r\nConnection: close\r\n\r\n", token)
+	fmt.Fprintf(conn, "PUT /v1/content?path=stall HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer %s\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n", token)
 	r := bufio.NewReader(conn)
 	res, e := http.ReadResponse(r, nil)
 	if e != nil || res.StatusCode != 100 {
@@ -381,5 +381,94 @@ func TestHTTP2InterruptedPatch(t *testing.T) {
 	}
 	if _, e = c.Commit(ctx, u.ID); e != nil || read(t, x.r, "out") != "abcdef" {
 		t.Fatal(e)
+	}
+}
+
+func TestOpenPatchTakeover(t *testing.T) {
+	for _, abort := range []bool{false, true} {
+		x := setup(t)
+		s := serve(t, x, true)
+		u, e := s.c.CreateUpload(ctx, "out", 6, sdk.WriteOptions{}, sdk.LeaseOptions{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		c, e := net.Dial("tcp", s.Listener.Addr().String())
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		fmt.Fprintf(c, "PATCH %s HTTP/1.1\r\nHost: local\r\nContent-Type: application/offset+octet-stream\r\nTus-Resumable: 1.0.0\r\nUpload-Offset: 0\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n", u.URL)
+		reader := bufio.NewReader(c)
+		res, e := http.ReadResponse(reader, nil)
+		if e != nil || res.StatusCode != 100 {
+			t.Fatal(res, e)
+		}
+		res.Body.Close()
+		fmt.Fprint(c, "old")
+		h := send(t, "HEAD", u.URL, "", 200, "Tus-Resumable", "1.0.0")
+		if h.Get("Upload-Offset") != "0" {
+			t.Fatal(h)
+		}
+		s.now.Add(61)
+		h = send(t, "HEAD", u.URL, "", 401, "Tus-Resumable", "1.0.0")
+		if h.Get("Tus-Resumable") != "1.0.0" {
+			t.Fatal(h)
+		}
+		lease, e := s.c.Renew(ctx, u.ID, sdk.LeaseOptions{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if abort {
+			if e = s.c.Abort(ctx, u.ID); e != nil {
+				t.Fatal(e)
+			}
+			send(t, "HEAD", lease.URL, "", 404, "Tus-Resumable", "1.0.0")
+		} else {
+			local, cancel := context.WithTimeout(ctx, 6*time.Second)
+			e = sdk.Resume(local, lease.URL, strings.NewReader("abcdef"), 6, sdk.TransferOptions{RetryDelays: []time.Duration{}})
+			cancel()
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = s.c.Commit(ctx, u.ID); e != nil || read(t, x.r, "out") != "abcdef" {
+				t.Fatal(e)
+			}
+		}
+		c.Close()
+	}
+}
+
+func TestKeepAliveStallAndEarlyRejection(t *testing.T) {
+	x := setup(t)
+	l := adapter.Defaults()
+	l.TransferIdle = 250 * time.Millisecond
+	h, e := adapter.New(x.r, adapter.Options{Token: token, Limits: l})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := httptest.NewServer(h)
+	defer s.Close()
+	for _, tc := range []struct {
+		q    string
+		code int
+	}{{"path=stall", 408}, {"bad=key", 400}} {
+		c, e := net.Dial("tcp", s.Listener.Addr().String())
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(4 * time.Second))
+		fmt.Fprintf(c, "PUT /v1/content?%s HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer %s\r\nContent-Length: 1000\r\n\r\nabc", tc.q, token)
+		res, e := http.ReadResponse(bufio.NewReader(c), nil)
+		if e != nil || res.StatusCode != tc.code || !res.Close {
+			t.Fatal(res, e)
+		}
+		res.Body.Close()
+	}
+	shutdown, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := s.Config.Shutdown(shutdown); err != nil {
+		t.Fatal(err)
 	}
 }

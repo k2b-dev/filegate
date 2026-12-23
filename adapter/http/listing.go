@@ -13,19 +13,15 @@ import (
 	"github.com/k2b-dev/filegate/v8/domain"
 )
 
-func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root, p string, q url.Values) error {
-	if err := take(h.scans, "scan"); err != nil {
-		return err
-	}
-	defer func() { <-h.scans }()
+func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root, p string, q url.Values, release func()) error {
 	l := h.opts.Limits
-	ctx, cancel := context.WithTimeout(r.Context(), l.ScanTime)
-	defer cancel()
 	if q.Get("stream") == "true" {
 		if r.URL.Path != "/v1/entries" || q.Has("limit") || q.Has("offset") || q.Has("type") || q.Has("sort") || q.Has("order") {
 			return domain.ErrInvalid
 		}
-		return stream(ctx, w, root, p, l.TransferIdle)
+		view := *root
+		view.Config.MaxEntries = l.StreamEntries
+		return stream(r.Context(), w, &view, p, l.TransferIdle)
 	}
 	o := domain.ListingOptions{Sort: q.Get("sort"), Order: q.Get("order"), Type: q.Get("type"), Limit: l.Page}
 	var err error
@@ -50,11 +46,15 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root
 		}
 		maxHits = l.SearchHits
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), l.ScanTime)
+	defer cancel()
 	page, err := root.List(ctx, p, query, o, maxHits)
 	if err != nil {
 		return err
 	}
-	send(w, 200, page)
+	release()
+	c := http.NewResponseController(w)
+	send(progressWriter{w, c, l.TransferIdle}, 200, page)
 	return nil
 }
 

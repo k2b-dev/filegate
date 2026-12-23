@@ -1,6 +1,7 @@
 package httpadapter
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"slices"
@@ -9,7 +10,7 @@ import (
 	"github.com/k2b-dev/filegate/v8/domain"
 )
 
-func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Root) error {
+func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Root, release func()) error {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return domain.ErrInvalid
@@ -49,7 +50,7 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 	code := 200
 	switch r.Method + " " + r.URL.Path {
 	case "GET /v1/entries", "GET /v1/search":
-		return h.list(w, r, root, p, q)
+		return h.list(w, r, root, p, q, release)
 	case "POST /v1/move", "POST /v1/copy":
 		var body api.TransferRequest
 		if err = h.decode(w, r, &body); err != nil {
@@ -69,10 +70,14 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 			}
 			v, err = root.Move(src, dest)
 		} else {
-			v, err = root.Copy(r.Context(), src, dest, body.Recursive)
+			ctx, cancel := context.WithTimeout(r.Context(), h.opts.Limits.MutationTime)
+			defer cancel()
+			v, err = root.Copy(ctx, src, dest, body.Recursive)
 		}
 	case "DELETE /v1/entries":
-		err = root.Remove(r.Context(), p, q.Get("recursive") == "true")
+		ctx, cancel := context.WithTimeout(r.Context(), h.opts.Limits.MutationTime)
+		defer cancel()
+		err = root.Remove(ctx, p, q.Get("recursive") == "true")
 		code = 204
 	case "GET /v1/stat":
 		v, err = root.Stat(p)

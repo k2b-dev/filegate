@@ -102,7 +102,7 @@ func TestUploadRecoveryTruncatesOnlyUnconfirmedBytes(t *testing.T) {
 	if e = os.Truncate(filepath.Join(x.stage, "tus-"+u.ID, "data/item"), 2); e != nil {
 		t.Fatal(e)
 	}
-	if e = restart(t, x, 1700000002); !errors.Is(e, domain.ErrDamaged) {
+	if e = restart(t, x, 1700000002); e != nil || x.r.MaintenanceError() == "" {
 		t.Fatal(e)
 	}
 }
@@ -217,5 +217,110 @@ func TestExpiredUploadCleanup(t *testing.T) {
 	}
 	if _, e := os.Stat(filepath.Join(x.stage, "tus-"+u.ID)); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal(e)
+	}
+}
+
+type recoverFiles struct {
+	domain.Files
+	failRemove string
+	failSync   bool
+}
+
+func (f *recoverFiles) Remove(p string) error {
+	if f.failRemove != "" && strings.HasSuffix(p, f.failRemove) {
+		return io.ErrUnexpectedEOF
+	}
+	return f.Files.Remove(p)
+}
+func (f *recoverFiles) Rename(a, b string, replace bool) error {
+	if err := f.Files.Rename(a, b, replace); err != nil {
+		return err
+	}
+	if f.failSync && strings.HasSuffix(b, "/record") {
+		return domain.ErrUncertain
+	}
+	return nil
+}
+func (f *recoverFiles) Sync(p string) error {
+	if f.failSync {
+		return domain.ErrUncertain
+	}
+	return f.Files.Sync(p)
+}
+func (f *recoverFiles) Identity(st os.FileInfo) (uint64, uint64, uint32, uint32, uint64) {
+	d, i, u, g, n := f.Files.Identity(st)
+	return d + 1, i, u, g, n
+}
+
+func TestUploadRecoveryAccounting(t *testing.T) {
+	x := setup(t)
+	a := staged(t, x.r, "a")
+	b := staged(t, x.r, "b")
+	f := &recoverFiles{Files: x.files}
+	r := &domain.Root{Files: f, Config: x.r.Config, MaxBytes: x.r.MaxBytes}
+	now := func() time.Time { return time.Unix(1700000010, 0) }
+	if err := r.Start(domain.UploadLimits{Count: 1, Bytes: 2, Lifetime: time.Hour}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{a.ID, b.ID} {
+		if u, e := r.Upload(id); e != nil || u.Offset != 3 {
+			t.Fatal(u, e)
+		}
+	}
+	if _, e := r.CreateUpload("third", 1, domain.WriteOptions{}); !errors.Is(e, domain.ErrUploadCapacity) {
+		t.Fatal(e)
+	}
+	f.failRemove = "/record"
+	if n, e := r.CommitUpload(a.ID); e != nil || n.Path != "a" || r.MaintenanceError() == "" {
+		t.Fatal(n, e)
+	}
+	f.failRemove = ""
+	if err := r.Cleanup(); err != nil || r.MaintenanceError() != "" {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(x.stage, "tus-"+a.ID)); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	r.Config.Path += "-other"
+	if err := r.Start(domain.UploadLimits{Count: 1, Bytes: 10, Lifetime: time.Hour}, now); err != nil || r.MaintenanceError() == "" {
+		t.Fatal(err)
+	}
+	if _, err := r.Upload(b.ID); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(x.stage, "tus-"+b.ID, "record")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUploadDurableOffsetAndAbortRecovery(t *testing.T) {
+	for _, part := range []string{"/pending", "/data/item", "/data"} {
+		x := setup(t)
+		u, err := x.r.CreateUpload("out", 6, domain.WriteOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &recoverFiles{Files: x.files, failSync: true}
+		x.r.Files = f
+		if _, err = x.r.Append(ctx, u.ID, 0, 3, strings.NewReader("abc")); !errors.Is(err, domain.ErrUncertain) {
+			t.Fatal(err)
+		}
+		if _, err = x.r.Upload(u.ID); !errors.Is(err, domain.ErrUncertain) {
+			t.Fatal(err)
+		}
+		f.failSync = false
+		if got, e := x.r.Upload(u.ID); e != nil || got.Offset != 3 {
+			t.Fatal(got, e)
+		}
+		f.failRemove = part
+		if err = x.r.AbortUpload(u.ID); !errors.Is(err, domain.ErrUncertain) {
+			t.Fatal(err)
+		}
+		if err = restart(t, x, 1700000001); err != nil || x.r.MaintenanceError() != "" {
+			t.Fatal(err)
+		}
+		if _, err = os.Stat(filepath.Join(x.stage, "tus-"+u.ID)); !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
 	}
 }

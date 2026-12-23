@@ -105,7 +105,7 @@ func TestScanBoundsAndPartialOperations(t *testing.T) {
 	s := serve(t, x, false)
 	count := 0
 	e = s.c.Stream(ctx, "other", func(domain.Node) error { count++; return nil })
-	if e == nil || count != 1 {
+	if e != nil || count != 2 {
 		t.Fatal(count, e)
 	}
 }
@@ -157,7 +157,7 @@ func TestAppendBusyAndCleanup(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = r.CreateUpload("other", 1, domain.WriteOptions{}); !errors.Is(e, domain.ErrLimit) {
+	if _, e = r.CreateUpload("other", 1, domain.WriteOptions{}); !errors.Is(e, domain.ErrUploadCapacity) {
 		t.Fatal(e)
 	}
 	f := publishFiles{Files: x.files, block: make(chan struct{}), proceed: make(chan struct{})}
