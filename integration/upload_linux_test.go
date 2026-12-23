@@ -156,7 +156,7 @@ func TestUploadCommitIsolation(t *testing.T) {
 	if _, e := x.r.Stat("parallel"); e != nil {
 		t.Error(e)
 	}
-	if _, _, e := x.r.List(ctx, ".", "", domain.ListingOptions{Limit: 2}, 10); e != nil {
+	if _, e := x.r.List(ctx, ".", "", domain.ListingOptions{Limit: 2}, 10); e != nil {
 		t.Error(e)
 	}
 	close(f.proceed)

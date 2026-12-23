@@ -295,7 +295,7 @@ func TestACLUnsupportedAllowsOnlyOrdinaryFileOperations(t *testing.T) {
 	if _, err := x.r.Mkdir("nested", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "0700"}}); err != nil {
 		t.Fatal(err)
 	}
-	put(t, x.r, "nested/file", "plain", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0640", DirMode: "0700"}})
+	put(t, x.r, "nested/file", "plain", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0640"}})
 	assertKernelRights(t, x, "nested/file", 0640, os.Getuid(), os.Getgid())
 	assertKernelRights(t, x, "nested", 0700, os.Getuid(), os.Getgid())
 	put(t, x.r, "nested/file", "replacement", domain.WriteOptions{Overwrite: true})

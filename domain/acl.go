@@ -165,6 +165,12 @@ func (r *Root) SetACL(p string, scope ACLScope, acl ACL) (ACL, error) {
 	if e != nil {
 		return ACL{}, e
 	}
+	if scope == AccessACL && before.Mode()&os.ModeSetgid != 0 {
+		_, _, _, gid, _ := r.Files.Identity(before)
+		if !r.canSetGroup(gid) {
+			return ACL{}, os.ErrPermission
+		}
+	}
 	if e = r.Files.SetACL(f, scope, acl); e != nil {
 		return ACL{}, e
 	}
@@ -175,17 +181,21 @@ func (r *Root) SetACL(p string, scope ACLScope, acl ACL) (ACL, error) {
 		if special != 0 {
 			after, e := f.Stat()
 			if e != nil {
-				return ACL{}, e
+				return ACL{}, ErrUncertain
 			}
 			if e = r.chmod(f, after.Mode().Perm()|special); e != nil {
-				return ACL{}, e
+				return ACL{}, ErrUncertain
 			}
 		}
 	}
 	if e = f.Sync(); e != nil {
-		return ACL{}, e
+		return ACL{}, ErrUncertain
 	}
-	return r.Files.GetACL(f, scope)
+	got, err := r.Files.GetACL(f, scope)
+	if err != nil {
+		return ACL{}, ErrUncertain
+	}
+	return got, nil
 }
 
 func (r *Root) ClearDefaultACL(p string) error {
@@ -200,5 +210,8 @@ func (r *Root) ClearDefaultACL(p string) error {
 	if e = r.Files.ClearDefaultACL(f); e != nil {
 		return e
 	}
-	return f.Sync()
+	if err := f.Sync(); err != nil {
+		return ErrUncertain
+	}
+	return nil
 }

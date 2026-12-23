@@ -24,6 +24,7 @@ type Files struct {
 	privateDev     uint64
 	privateIno     uint64
 	searchOnly     bool
+	expected       map[string]directoryID
 	protectPrivate bool
 }
 
@@ -67,10 +68,7 @@ func (f *Files) parent(p string) (*os.File, string, error) {
 		if c == "." {
 			continue
 		}
-		flags := unix.O_RDONLY
-		if f.searchOnly {
-			flags = unix.O_PATH
-		}
+		flags := unix.O_PATH
 		next, e := unix.Openat(fd, c, flags|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		unix.Close(fd)
 		if e != nil {
@@ -94,7 +92,15 @@ func (f *Files) parent(p string) (*os.File, string, error) {
 		unix.Close(fd)
 		return nil, "", os.ErrInvalid
 	}
-	return os.NewFile(uintptr(fd), path.Dir(p)), last, nil
+	d := os.NewFile(uintptr(fd), path.Dir(p))
+	if want, ok := f.expected[path.Dir(p)]; ok {
+		got, e := directoryIdentity(d)
+		if e != nil || got != want {
+			d.Close()
+			return nil, "", domain.ErrConflict
+		}
+	}
+	return d, last, nil
 }
 
 func (f *Files) Open(p string, flag int, mode os.FileMode) (*os.File, error) {
@@ -148,6 +154,29 @@ func (f *Files) Stat(p string) (os.FileInfo, error) {
 	return o.Stat()
 }
 
+// StatChild uses a single component relative to a previously opened directory.
+func (f *Files) StatChild(dir *os.File, name string) (os.FileInfo, error) {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return nil, os.ErrInvalid
+	}
+	child := Files{root: dir, protectPrivate: f.private != nil || f.protectPrivate, privateDev: f.privateDev, privateIno: f.privateIno}
+	return child.Stat(name)
+}
+
+// Only the final parent of a mutation needs a syncable descriptor.
+func (f *Files) mutationParent(p string) (*os.File, string, error) {
+	d, n, err := f.parent(p)
+	if err != nil || f.searchOnly {
+		return d, n, err
+	}
+	defer d.Close()
+	fd, err := unix.Openat(int(d.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	return os.NewFile(uintptr(fd), d.Name()), n, nil
+}
+
 func (f *Files) Mkdir(p string, mode os.FileMode) error {
 	d, n, e := f.parent(p)
 	if e != nil {
@@ -158,12 +187,12 @@ func (f *Files) Mkdir(p string, mode os.FileMode) error {
 }
 
 func (f *Files) Rename(a, b string, replace bool) error {
-	ad, an, e := f.parent(a)
+	ad, an, e := f.mutationParent(a)
 	if e != nil {
 		return e
 	}
 	defer ad.Close()
-	bd, bn, e := f.parent(b)
+	bd, bn, e := f.mutationParent(b)
 	if e != nil {
 		return e
 	}
@@ -186,7 +215,7 @@ func (f *Files) Rename(a, b string, replace bool) error {
 
 // Remove unlinks one entry only. The domain owns recursive work budgets.
 func (f *Files) Remove(p string) error {
-	d, n, e := f.parent(p)
+	d, n, e := f.mutationParent(p)
 	if e != nil {
 		return e
 	}
@@ -206,7 +235,10 @@ func (f *Files) Remove(p string) error {
 	if f.searchOnly {
 		return nil
 	}
-	return d.Sync()
+	if e = d.Sync(); e != nil {
+		return fmt.Errorf("%w: %v", domain.ErrUncertain, e)
+	}
+	return nil
 }
 
 func (f *Files) SyncFile(file *os.File) error { return file.Sync() }
@@ -269,7 +301,7 @@ func (f *Files) stageDirectory(dir string, attach bool) error {
 		return err
 	}
 	rootDev, rootIno, _, _, _ := f.Identity(root)
-	if dev != rootDev || ino == rootIno || st.Mode().Perm() != 0700 || uid != uint32(os.Geteuid()) {
+	if dev != rootDev || ino == rootIno || domain.UnixMode(st.Mode()) != 0700 || uid != uint32(os.Geteuid()) {
 		return fmt.Errorf("staging_dir must be separate, on the same filesystem, daemon-owned and 0700")
 	}
 	var a, b unix.Statx_t

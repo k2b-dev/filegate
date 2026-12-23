@@ -80,14 +80,14 @@ func TestScanBoundsAndPartialOperations(t *testing.T) {
 	for _, s := range []string{"z", "a", "bb"} {
 		put(t, x.r, "d/"+s, s, domain.WriteOptions{})
 	}
-	items, more, e := x.r.List(ctx, "d", "", domain.ListingOptions{Sort: "size", Order: "desc", Limit: 1}, 3)
-	if e != nil || len(items) != 1 || items[0].Path != "d/bb" || !more {
-		t.Fatal(items, more, e)
+	page, e := x.r.List(ctx, "d", "", domain.ListingOptions{Sort: "size", Order: "desc", Limit: 1}, 3)
+	if e != nil || len(page.Items) != 1 || page.Items[0].Path != "d/bb" || page.Next == nil {
+		t.Fatal(page, e)
 	}
-	if _, _, e = x.r.List(ctx, ".", "b", domain.ListingOptions{Limit: 1}, 1); e != nil {
+	if _, e = x.r.List(ctx, ".", "b", domain.ListingOptions{Limit: 1}, 1); e != nil {
 		t.Fatal(e)
 	}
-	if _, _, e = x.r.List(ctx, "d", "", domain.ListingOptions{Limit: 1}, 2); !errors.Is(e, domain.ErrLimit) {
+	if _, e = x.r.List(ctx, "d", "", domain.ListingOptions{Limit: 1}, 2); !errors.Is(e, domain.ErrLimit) {
 		t.Fatal(e)
 	}
 	if _, e = x.r.Copy(ctx, "d", "d/sub", true); !errors.Is(e, domain.ErrInvalid) {

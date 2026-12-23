@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"reflect"
 	"strconv"
 	"syscall"
@@ -27,6 +28,9 @@ func (r *Root) Mkdir(p string, o DirectoryOptions) (Node, error) {
 	p, e := validWrite(p)
 	if e != nil {
 		return Node{}, e
+	}
+	if o.Ownership != nil && o.Ownership.Mode != "" {
+		return Node{}, ErrInvalid
 	}
 	if e = validateOwnership(o.Ownership); e != nil {
 		return Node{}, e
@@ -90,6 +94,9 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 		return Node{}, e
 	}
 	n := r.describe(p, st)
+	if e = r.samePath(path.Dir(p), parent); e != nil {
+		return Node{}, e
+	}
 	if e = r.Files.Rename(temp, p, false); e != nil {
 		if errors.Is(e, os.ErrExist) {
 			return Node{}, r.classifyPathConflict(p, e)

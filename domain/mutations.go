@@ -37,17 +37,21 @@ func (r *Root) Move(p, target string) (Node, error) {
 	if p == target || strings.HasPrefix(target, p+"/") {
 		return Node{}, ErrInvalid
 	}
-	n, err := r.Stat(p)
+	original, err := r.Files.Stat(p)
 	if err != nil {
 		return Node{}, err
 	}
-	if n.Type == "special" {
+	if r.describe(p, original).Type == "special" {
 		return Node{}, ErrInvalid
 	}
 	if err = r.Files.Rename(p, target, false); err != nil {
 		return Node{}, err
 	}
-	return r.Stat(target)
+	st, err := r.Files.Stat(target)
+	if err != nil || !os.SameFile(original, st) {
+		return Node{}, ErrUncertain
+	}
+	return r.describe(target, st), nil
 }
 
 func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (Node, error) {
@@ -62,13 +66,14 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (Node
 	if p == target || strings.HasPrefix(target, p+"/") {
 		return Node{}, ErrInvalid
 	}
-	source, err := r.Stat(p)
+	source, err := r.Files.Stat(p)
 	if err != nil {
 		return Node{}, err
 	}
 	remaining := r.Config.MaxCopyBytes
 	completed := 0
-	copyOne := func(name, dest string, n Node) (Node, error) {
+	copyOne := func(name, dest string, st os.FileInfo) (Node, error) {
+		n := r.describe(name, st)
 		if err := ctx.Err(); err != nil {
 			return Node{}, err
 		}
@@ -87,9 +92,25 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (Node
 				return Node{}, err
 			}
 			defer f.Close()
+			opened, err := f.Stat()
+			if err != nil {
+				return Node{}, err
+			}
+			if !os.SameFile(opened, st) {
+				return Node{}, ErrConflict
+			}
 			limited := *r
 			limited.MaxBytes = min(remaining, r.MaxBytes)
-			node, err := limited.Put(ctx, dest, f, WriteOptions{})
+			node, err := limited.put(ctx, dest, f, WriteOptions{}, func() error {
+				now, e := f.Stat()
+				if e != nil {
+					return e
+				}
+				if now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime()) {
+					return ErrConflict
+				}
+				return r.samePath(name, st)
+			})
 			remaining -= node.Size
 			return node, err
 		default:
@@ -97,11 +118,11 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (Node
 		}
 	}
 	result, err := copyOne(p, target, source)
-	if err != nil || !source.Directory {
+	if err != nil || !source.IsDir() {
 		return result, err
 	}
 	completed++
-	err = r.Scan(ctx, p, true, func(name string, n Node) error {
+	err = r.scan(ctx, p, traversal{recursive: true, copySource: source, entries: r.Config.MaxEntries}, func(name string, n os.FileInfo) error {
 		_, e := copyOne(name, path.Join(target, strings.TrimPrefix(name, p+"/")), n)
 		if e == nil {
 			completed++
@@ -137,14 +158,24 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) error {
 				return err
 			}
 			defer d.Close()
+			pinned, e := d.Stat()
+			if e != nil {
+				return e
+			}
+			if !os.SameFile(st, pinned) {
+				return ErrConflict
+			}
 			for {
 				names, e := d.Readdirnames(128)
 				for _, child := range names {
 					file, err := validWrite(path.Join(name, child))
 					if err != nil {
+						return ErrConflict
+					}
+					if err = r.samePath(name, pinned); err != nil {
 						return err
 					}
-					if err = remove(file, depth+1); err != nil {
+					if err = remove(file, depth+1); err != nil && !errors.Is(err, os.ErrNotExist) {
 						return err
 					}
 				}
@@ -155,6 +186,9 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) error {
 					return e
 				}
 			}
+		}
+		if err := r.samePath(name, st); err != nil {
+			return err
 		}
 		if err := r.Files.Remove(name); err != nil {
 			return err

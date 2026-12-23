@@ -28,13 +28,22 @@ import (
 const workerMarker = "--filegate-execution-worker"
 const packetLimit = 64 << 10
 
+type directoryID struct{ Dev, Ino uint64 }
+
+func directoryIdentity(d *os.File) (directoryID, error) {
+	var st unix.Stat_t
+	err := unix.Fstat(int(d.Fd()), &st)
+	return directoryID{uint64(st.Dev), st.Ino}, err
+}
+
 type executionRequest struct {
-	Op      string      `json:"op"`
-	Path    string      `json:"path,omitempty"`
-	Target  string      `json:"target,omitempty"`
-	Flags   int         `json:"flags,omitempty"`
-	Mode    os.FileMode `json:"mode,omitempty"`
-	Replace bool        `json:"replace,omitempty"`
+	SourceParent, TargetParent *directoryID
+	Op                         string      `json:"op"`
+	Path                       string      `json:"path,omitempty"`
+	Target                     string      `json:"target,omitempty"`
+	Flags                      int         `json:"flags,omitempty"`
+	Mode                       os.FileMode `json:"mode,omitempty"`
+	Replace                    bool        `json:"replace,omitempty"`
 
 	UID        int             `json:"uid,omitempty"`
 	GID        int             `json:"gid,omitempty"`
@@ -274,6 +283,10 @@ func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply
 	output, err := e.reader.read(e.conn, &reply)
 	if err != nil {
 		_ = e.Close()
+		switch q.Op {
+		case "remove", "rename", "mkdir", "publish", "setACL", "chmod", "chown", "clearACL":
+			return reply, nil, domain.ErrUncertain
+		}
 		return reply, nil, err
 	}
 	if reply.Error != "" {
@@ -282,6 +295,8 @@ func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply
 		}
 		var cause error
 		switch reply.Kind {
+		case "conflict":
+			cause = domain.ErrConflict
 		case "permission":
 			cause = os.ErrPermission
 		case "notExist":
@@ -356,6 +371,18 @@ func (e *executionFiles) MetadataOpen(p string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), p), nil
 }
 
+func (e *executionFiles) StatChild(dir *os.File, name string) (os.FileInfo, error) {
+	_, out, err := e.call(executionRequest{Op: "child", Path: name}, dir)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, io.ErrUnexpectedEOF
+	}
+	defer out.Close()
+	return out.Stat()
+}
+
 func (e *executionFiles) Stat(p string) (os.FileInfo, error) {
 	f, err := e.Open(p, unix.O_PATH, 0)
 	if err != nil {
@@ -365,26 +392,58 @@ func (e *executionFiles) Stat(p string) (os.FileInfo, error) {
 	return f.Stat()
 }
 
+// Keep the actual parents open for fsync. The worker must independently
+// resolve them with the actor's credentials and match the pinned identities.
+func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
+	var dirs []*os.File
+	defer func() {
+		for _, d := range dirs {
+			d.Close()
+		}
+	}()
+	for _, v := range []struct {
+		path string
+		id   **directoryID
+	}{{q.Path, &q.SourceParent}, {q.Target, &q.TargetParent}} {
+		if v.path == "" {
+			continue
+		}
+		d, err := e.Files.Open(path.Dir(v.path), os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		dirs = append(dirs, d)
+		id, err := directoryIdentity(d)
+		if err != nil {
+			return err
+		}
+		*v.id = &id
+	}
+	if _, _, err := e.call(q, private); err != nil {
+		return err
+	}
+	var result error
+	if private != nil && private.Sync() != nil {
+		result = domain.ErrUncertain
+	}
+	for _, d := range dirs {
+		if err := d.Sync(); err != nil {
+			result = domain.ErrUncertain
+		}
+	}
+	return result
+}
 func (e *executionFiles) Mkdir(p string, mode os.FileMode) error {
 	if privatePath(p) {
 		return e.Files.Mkdir(p, mode)
 	}
-	_, _, err := e.call(executionRequest{Op: "mkdir", Path: p, Mode: mode}, nil)
-	if err != nil {
-		return err
-	}
-	return e.Files.Sync(path.Dir(p))
+	return e.mutate(executionRequest{Op: "mkdir", Path: p, Mode: mode}, nil)
 }
-
 func (e *executionFiles) Remove(p string) error {
 	if privatePath(p) {
 		return e.Files.Remove(p)
 	}
-	_, _, err := e.call(executionRequest{Op: "remove", Path: p}, nil)
-	if err != nil {
-		return err
-	}
-	return e.Files.Sync(path.Dir(p))
+	return e.mutate(executionRequest{Op: "remove", Path: p}, nil)
 }
 
 func (e *executionFiles) Chmod(f *os.File, mode os.FileMode) error {
@@ -435,14 +494,7 @@ func (e *executionFiles) Rename(a, b string, replace bool) error {
 		return os.ErrInvalid
 	}
 	if !privatePath(a) {
-		_, _, err := e.call(executionRequest{Op: "rename", Path: a, Target: b, Replace: replace}, nil)
-		if err != nil {
-			return err
-		}
-		if err = e.Files.Sync(path.Dir(b)); err != nil {
-			return err
-		}
-		return e.Files.Sync(path.Dir(a))
+		return e.mutate(executionRequest{Op: "rename", Path: a, Target: b, Replace: replace}, nil)
 	}
 	// A resumable upload already has a dedicated private directory. Keep
 	// its inode at the recorded location until the final rename, even on crash.
@@ -487,15 +539,12 @@ func (e *executionFiles) Rename(a, b string, replace bool) error {
 }
 
 func (e *executionFiles) publish(dir *os.File, item, target string, replace bool) error {
-	_, _, err := e.call(executionRequest{Op: "publish", Target: target, Replace: replace}, dir)
+	err := e.mutate(executionRequest{Op: "publish", Target: target, Replace: replace}, dir)
 	if err != nil {
 		if _, check := e.Files.Stat(item); check != nil {
 			return fmt.Errorf("%w: %v", domain.ErrUncertain, err)
 		}
 		return err
-	}
-	if err = errors.Join(e.Files.Sync(path.Dir(target)), dir.Sync()); err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrUncertain, err)
 	}
 	return nil
 }
@@ -565,6 +614,8 @@ func RunExecutionWorker() (bool, error) {
 				reply.Errno = int(errno)
 			}
 			switch {
+			case errors.Is(err, domain.ErrConflict):
+				reply.Kind = "conflict"
 			case errors.Is(err, os.ErrPermission):
 				reply.Kind = "permission"
 			case errors.Is(err, os.ErrNotExist):
@@ -594,12 +645,29 @@ func executeRequest(f *Files, q executionRequest, input *os.File) (executionRepl
 	if q.Path != "" && privatePath(q.Path) || q.Target != "" && privatePath(q.Target) {
 		return reply, nil, os.ErrPermission
 	}
-	metadata := q.Op == "chmod" || q.Op == "chown" || q.Op == "getACL" || q.Op == "setACL" || q.Op == "clearACL" || q.Op == "publish"
+	metadata := q.Op == "child" || q.Op == "chmod" || q.Op == "chown" || q.Op == "getACL" || q.Op == "setACL" || q.Op == "clearACL" || q.Op == "publish"
 	if metadata != (input != nil) {
 		return reply, nil, os.ErrInvalid
 	}
 	var err error
+	f.expected = nil
+	if q.SourceParent != nil || q.TargetParent != nil {
+		f.expected = make(map[string]directoryID, 2)
+		if q.SourceParent != nil {
+			f.expected[path.Dir(q.Path)] = *q.SourceParent
+		}
+		if q.TargetParent != nil {
+			f.expected[path.Dir(q.Target)] = *q.TargetParent
+		}
+	}
 	switch q.Op {
+	case "child":
+		if q.Path == "" || q.Path == "." || q.Path == ".." || strings.Contains(q.Path, "/") {
+			return reply, nil, os.ErrInvalid
+		}
+		child := Files{root: input, protectPrivate: true, privateDev: f.privateDev, privateIno: f.privateIno}
+		out, err := child.Open(q.Path, unix.O_PATH, 0)
+		return reply, out, err
 	case "open":
 		var out *os.File
 		out, err = f.Open(q.Path, q.Flags, q.Mode)

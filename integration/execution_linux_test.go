@@ -91,7 +91,7 @@ func TestExecutionReadTraversalAndLeafPermissions(t *testing.T) {
 	if got := read(t, r, "search/leaf"); got != "private bytes" {
 		t.Fatal(got)
 	}
-	if _, _, err := r.List(ctx, "search", "", domain.ListingOptions{Limit: 10}, 10); err == nil {
+	if _, err := r.List(ctx, "search", "", domain.ListingOptions{Limit: 10}, 10); err == nil {
 		t.Fatal("execute-only directory was listed")
 	} else {
 		requireExecutionDenied(t, err)

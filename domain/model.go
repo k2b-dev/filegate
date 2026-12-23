@@ -64,6 +64,7 @@ type Files interface {
 	ReopenUpload(string) (*os.File, error)
 	Open(string, int, os.FileMode) (*os.File, error)
 	Stat(string) (os.FileInfo, error)
+	StatChild(*os.File, string) (os.FileInfo, error)
 	Mkdir(string, os.FileMode) error
 	Rename(string, string, bool) error
 	Remove(string) error

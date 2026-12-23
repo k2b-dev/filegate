@@ -25,7 +25,7 @@ func CleanPath(p string) (string, error) {
 		return "", ErrInvalid
 	}
 	for _, part := range strings.Split(p, "/") {
-		if part == ".." || part == ".filegate" || strings.HasPrefix(part, ".fg-") {
+		if len(part) > 255 || part == ".." || part == ".filegate" || strings.HasPrefix(part, ".fg-") {
 			return "", ErrInvalid
 		}
 	}
@@ -109,6 +109,9 @@ func (r *Root) Open(p string) (*os.File, error) {
 }
 
 func ValidateOptions(o WriteOptions) error {
+	if o.Ownership != nil && o.Ownership.DirMode != "" {
+		return ErrInvalid
+	}
 	if o.AccessACL != nil {
 		if _, err := NormalizeACL(*o.AccessACL); err != nil {
 			return err
@@ -144,6 +147,9 @@ func (c contextReader) Read(b []byte) (int, error) {
 }
 
 func (r *Root) Put(ctx context.Context, p string, body io.Reader, o WriteOptions) (Node, error) {
+	return r.put(ctx, p, body, o, nil)
+}
+func (r *Root) put(ctx context.Context, p string, body io.Reader, o WriteOptions, check func() error) (Node, error) {
 	p, err := r.WriteTarget(p, o)
 	if err != nil {
 		return Node{}, err
@@ -161,12 +167,27 @@ func (r *Root) Put(ctx context.Context, p string, body io.Reader, o WriteOptions
 	if err = ctx.Err(); err != nil {
 		return Node{}, err
 	}
+	if check != nil {
+		if err = check(); err != nil {
+			return Node{}, err
+		}
+	}
 	return r.publish(tmp, p, f, o)
 }
 
 // The caller owns an unpublished inode. No network read or data copy occurs
 // during publication. Rename, not the existence check, enforces no-replace.
 func (r *Root) publish(tmp, p string, f *os.File, o WriteOptions) (Node, error) {
+	// Flush bulk data before sampling live permissions.
+	if o.Overwrite {
+		if err := r.Files.SyncFile(f); err != nil {
+			return Node{}, err
+		}
+	}
+	parent, err := r.Files.Stat(path.Dir(p))
+	if err != nil {
+		return Node{}, err
+	}
 	st, err := r.Files.Stat(p)
 	exists := err == nil
 	if exists && (!o.Overwrite || !st.Mode().IsRegular()) {
@@ -184,6 +205,14 @@ func (r *Root) publish(tmp, p string, f *os.File, o WriteOptions) (Node, error) 
 	n, err := r.describeFile(p, f)
 	if err != nil {
 		return Node{}, err
+	}
+	if err = r.samePath(path.Dir(p), parent); err != nil {
+		return Node{}, err
+	}
+	if exists {
+		if err = r.samePath(p, st); err != nil {
+			return Node{}, err
+		}
 	}
 	if err = r.Files.Rename(tmp, p, exists); err != nil {
 		if errors.Is(err, os.ErrExist) {

@@ -50,14 +50,9 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root
 		}
 		maxHits = l.SearchHits
 	}
-	items, more, err := root.List(ctx, p, query, o, maxHits)
+	page, err := root.List(ctx, p, query, o, maxHits)
 	if err != nil {
 		return err
-	}
-	page := api.Page{Items: items}
-	if more {
-		next := o.Offset + len(items)
-		page.Next = &next
 	}
 	send(w, 200, page)
 	return nil

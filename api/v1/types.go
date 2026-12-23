@@ -117,10 +117,7 @@ type Capacity struct {
 	Available uint64 `json:"available"`
 }
 
-type Page struct {
-	Items []Node `json:"items"`
-	Next  *int   `json:"next,omitempty"`
-}
+type Page = domain.Page
 
 type StreamEntry struct {
 	Entry   *Node  `json:"entry,omitempty"`
