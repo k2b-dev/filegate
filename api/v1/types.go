@@ -1,50 +1,26 @@
 package apiv1
 
 import (
-	"github.com/k2b-dev/filegate/v7/domain"
+	"encoding/base64"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"time"
+	"unicode/utf8"
 )
 
 type Node = domain.Node
-type Page = domain.Page
-type MatchRange = domain.MatchRange
-type RootInfo = domain.RootInfo
-type Version = domain.Version
-type Session = domain.Session
-type SessionStatus struct {
-	ID               string       `json:"id"`
-	Root             string       `json:"root"`
-	Size             int64        `json:"size"`
-	ChunkSize        int64        `json:"chunkSize"`
-	Expires          time.Time    `json:"expires"`
-	State            SessionState `json:"state"`
-	UploadedSegments int          `json:"uploadedSegments"`
-	Received         int64        `json:"received"`
-	TerminalAt       *time.Time   `json:"terminalAt,omitempty"`
-	RetainUntil      *time.Time   `json:"retainUntil,omitempty"`
-}
-type SessionSegment = domain.SessionSegment
-type SessionSegmentPage = domain.SessionSegmentPage
-type SessionState = domain.SessionState
+type Upload = domain.Upload
+type Ownership = domain.Ownership
+type WriteOptions = domain.WriteOptions
 type DirectoryOptions = domain.DirectoryOptions
 type DirectoryACLs = domain.DirectoryACLs
-type WriteOptions = domain.WriteOptions
-type Precondition = domain.Precondition
-type ListingOptions = domain.ListingOptions
-type Ownership = domain.Ownership
-type ExecutionIdentity = domain.ExecutionIdentity
-type ACLScope = domain.ACLScope
-type ACLPermissions = domain.ACLPermissions
-type ACLTag = domain.ACLTag
-type ACLEntry = domain.ACLEntry
 type ACL = domain.ACL
+type ACLEntry = domain.ACLEntry
+type ACLScope = domain.ACLScope
+type ACLTag = domain.ACLTag
+type ACLPermissions = domain.ACLPermissions
+type ExecutionIdentity = domain.ExecutionIdentity
 
 const (
-	SessionOpen      = domain.SessionOpen
-	SessionCommitted = domain.SessionCommitted
-	SessionAborted   = domain.SessionAborted
-	SessionExpired   = domain.SessionExpired
-
 	AccessACL      = domain.AccessACL
 	DefaultACL     = domain.DefaultACL
 	ACLOwner       = domain.ACLOwner
@@ -55,109 +31,86 @@ const (
 	ACLOther       = domain.ACLOther
 )
 
-type Metadata = domain.Metadata
-type Stats = domain.Stats
 type Error struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
+	Completed int    `json:"completed,omitempty"`
+	Error     string `json:"error"`
+	Message   string `json:"message"`
 }
-type DirectRequest struct {
-	Path      string `json:"path"`
-	Size      int64  `json:"size"`
-	ExpiresIn int    `json:"expiresIn,omitempty"`
-	WriteOptions
+type System struct {
+	Version          string `json:"version"`
+	ReadOnly         bool   `json:"readOnly"`
+	Execution        bool   `json:"execution"`
+	Direct           bool   `json:"direct"`
+	Tus              bool   `json:"tus"`
+	MaintenanceError string `json:"maintenanceError,omitempty"`
 }
-type DownloadOptions struct {
-	ExpiresIn int    `json:"expiresIn,omitempty"`
-	FileName  string `json:"fileName,omitempty"`
-}
-type DownloadRequest struct {
-	Path   string `json:"path,omitempty"`
-	FileID string `json:"fileId,omitempty"`
-	DownloadOptions
+type Path struct {
+	Path      string `json:"path,omitempty"`
+	PathBytes string `json:"pathBytes,omitempty"`
 }
 
-// ThumbnailRequest uses 256 for omitted dimensions; explicit zero is invalid.
-type ThumbnailRequest struct {
-	Path      string `json:"path"`
-	ExpiresIn int    `json:"expiresIn,omitempty"`
-	Width     *int   `json:"width,omitempty"`
-	Height    *int   `json:"height,omitempty"`
+func Name(p string) Path {
+	if utf8.ValidString(p) {
+		return Path{Path: p}
+	}
+	return Path{PathBytes: base64.RawURLEncoding.EncodeToString([]byte(p))}
+}
+func (q Path) Decode() (string, error) {
+	if q.PathBytes == "" {
+		return domain.CleanPath(q.Path)
+	}
+	if q.Path != "" {
+		return "", domain.ErrInvalid
+	}
+	p, e := base64.RawURLEncoding.Strict().DecodeString(q.PathBytes)
+	if e != nil || len(p) == 0 {
+		return "", domain.ErrInvalid
+	}
+	return domain.CleanPath(string(p))
+}
+
+type MkdirRequest struct {
+	Path
+	DirectoryOptions
+}
+type TransferRequest struct {
+	Path
+	Target    Path `json:"target"`
+	Recursive bool `json:"recursive,omitempty"`
+}
+type LeaseOptions struct {
+	ExpiresIn int `json:"expiresIn,omitempty"`
+}
+type DownloadRequest struct {
+	Path
+	LeaseOptions
+}
+type DirectRequest struct {
+	Path
+	Size *int64 `json:"size"`
+	WriteOptions
+	LeaseOptions
 }
 type DirectURL struct {
 	URL     string    `json:"url"`
 	Method  string    `json:"method"`
 	Expires time.Time `json:"expires"`
 }
-type SessionLeaseRequest struct {
-	ExpiresIn  int  `json:"expiresIn,omitempty"`
-	AllowAbort bool `json:"allowAbort,omitempty"`
+type Created struct {
+	ID string `json:"id"`
+	DirectURL
+	UploadExpires time.Time `json:"uploadExpires"`
 }
-type SessionLease struct {
-	URL        string    `json:"url"`
-	Expires    time.Time `json:"expires"`
-	Operations []string  `json:"operations"`
+type Capacity struct {
+	Bytes     uint64 `json:"bytes"`
+	Available uint64 `json:"available"`
 }
-type SessionCreateOptions struct {
-	ExpiresIn      int    `json:"expiresIn,omitempty"`
-	AllowAbort     bool   `json:"allowAbort,omitempty"`
-	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+type Page struct {
+	Items []Node `json:"items"`
+	Next  *int   `json:"next,omitempty"`
 }
-type SessionRequest struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
-	WriteOptions
-	SessionCreateOptions
-}
-type SessionCreated struct {
-	Session Session       `json:"session"`
-	Lease   *SessionLease `json:"lease,omitempty"`
-}
-type MkdirRequest struct {
-	Path string `json:"path"`
-	DirectoryOptions
-}
-type TransferResult = domain.TransferResult
-type VersionCopyRequest struct {
-	TargetExecution *ExecutionContext `json:"targetExecution,omitempty"`
-	Path            string            `json:"path"`
-	TargetRoot      string            `json:"targetRoot"`
-	TargetPath      string            `json:"targetPath"`
-	WriteOptions
-}
-type TransferRequest struct {
-	TargetExecution *ExecutionContext `json:"targetExecution,omitempty"`
-	ID              string            `json:"id,omitempty"`
-	Path            string            `json:"path"`
-	TargetRoot      string            `json:"targetRoot"`
-	TargetPath      string            `json:"targetPath"`
-	Move            bool              `json:"move"`
-	WriteOptions
-}
-type VersionRequest struct {
-	Pinned   bool     `json:"pinned"`
-	Metadata Metadata `json:"metadata,omitempty"`
-}
-type System struct {
-	Version          string    `json:"version"`
-	Started          time.Time `json:"started"`
-	UptimeSeconds    int64     `json:"uptimeSeconds"`
-	Ready            bool      `json:"ready"`
-	MaintenanceError string    `json:"maintenanceError,omitempty"`
-}
-
-type ArchiveItem struct {
-	Root        string `json:"root"`
-	Path        string `json:"path"`
-	ArchivePath string `json:"archivePath"`
-}
-type ArchiveRequest struct {
-	Items     []ArchiveItem `json:"items"`
-	ExpiresIn int           `json:"expiresIn,omitempty"`
-}
-type ArchiveLease struct {
-	URL      string    `json:"url"`
-	Method   string    `json:"method"`
-	Expires  time.Time `json:"expires"`
-	Manifest string    `json:"manifest"`
+type StreamEntry struct {
+	Entry   *Node  `json:"entry,omitempty"`
+	Done    bool   `json:"done,omitempty"`
+	Failure *Error `json:"failure,omitempty"`
 }

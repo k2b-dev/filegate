@@ -44,15 +44,13 @@ func (r *Root) Mkdir(p string, o DirectoryOptions) (Node, error) {
 			}
 		}
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.Config.ReadOnly {
+		return Node{}, ErrDisabled
+	}
 	return r.mkdir(p, o)
 }
 
 func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
-	if e := r.guard(); e != nil {
-		return Node{}, e
-	}
 	if _, e := r.Files.Stat(p); e == nil {
 		return Node{}, ErrPathConflict
 	} else if !errors.Is(e, os.ErrNotExist) {
@@ -69,7 +67,7 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 	if aclUnsupported && o.ACL != nil && (o.ACL.Access != nil || o.ACL.Default != nil) {
 		return Node{}, ErrACLUnsupported
 	}
-	temp := ".filegate/staging/" + newID()
+	temp := ".filegate/filegate-v8/" + newID()
 	if e = r.Files.Mkdir(temp, 0700); e != nil {
 		return Node{}, e
 	}
@@ -84,13 +82,6 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 	if e = r.prepareDirectory(f, parent, inherited, aclUnsupported, o); e != nil {
 		return Node{}, e
 	}
-	id := ""
-	if r.Config.Index {
-		id = newID()
-		if e = r.Files.SetID(f, id); e != nil {
-			return Node{}, e
-		}
-	}
 	if e = f.Sync(); e != nil {
 		return Node{}, e
 	}
@@ -98,18 +89,7 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 	if e != nil {
 		return Node{}, e
 	}
-	dev, ino, uid, gid, _ := r.Files.Identity(st)
-	n := Node{Root: r.Config.Name, Path: p, ID: id, Directory: true,
-		Modified: st.ModTime().UTC(), Mode: fmt.Sprintf("%04o", UnixMode(st.Mode())), UID: uid, GID: gid}
-	rec := publication{Path: p, Temp: temp, Node: n, Claim: claim{Device: dev, Inode: ino, Path: p}}
-	if r.Config.Managed {
-		rec.WriteGeneration = newID()
-	}
-	key := "pending/" + newID()
-	if e = r.State.Put(key, rec); e != nil {
-		return Node{}, e
-	}
-	r.needsRecovery = true
+	n := r.describe(p, st)
 	if e = r.Files.Rename(temp, p, false); e != nil {
 		if errors.Is(e, os.ErrExist) {
 			return Node{}, r.classifyPathConflict(p, e)
@@ -119,11 +99,6 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 		}
 		return Node{}, e
 	}
-	if e = r.finishPublication(key, rec); e != nil {
-		return Node{}, e
-	}
-	r.needsRecovery = false
-	r.invalidateStats()
 	return n, nil
 }
 

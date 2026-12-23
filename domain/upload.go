@@ -1,0 +1,522 @@
+package domain
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+var (
+	ErrOffset  = errors.New("upload offset mismatch")
+	ErrBusy    = errors.New("upload busy")
+	ErrDamaged = errors.New("damaged staging record")
+)
+
+type Upload struct {
+	ID      string    `json:"id"`
+	Size    int64     `json:"size"`
+	Offset  int64     `json:"offset"`
+	Expires time.Time `json:"expires"`
+}
+type record struct {
+	Upload
+	Tree                   string
+	CreatorUID, CreatorGID uint32
+	Path                   []byte
+	Identity               *ExecutionIdentity
+	Options                WriteOptions
+}
+type UploadLimits struct {
+	Count    int           `yaml:"max_uploads"`
+	Bytes    int64         `yaml:"max_bytes"`
+	Lifetime time.Duration `yaml:"lifetime"`
+}
+type uploads struct {
+	UploadLimits
+	now      func() time.Time
+	mu       sync.Mutex // membership and reservations only, never covers I/O
+	active   map[string]*pending
+	reserved int64
+}
+type pending struct {
+	mu sync.Mutex
+	record
+	removed bool
+}
+
+func (r *Root) Service() *Root {
+	if r.control != nil {
+		return r.control
+	}
+	return r
+}
+func (r *Root) Binding() (string, error) {
+	st, err := r.Service().Files.Stat(".")
+	if err != nil {
+		return "", err
+	}
+	dev, ino, _, _, _ := r.Files.Identity(st)
+	return fmt.Sprintf("%d:%d:%s", dev, ino, r.Config.Path), nil
+}
+
+// Only adopt a directory we initialized ourselves. A pre-existing directory
+// with an unrelated layout must never become the target of startup cleanup.
+func ensurePrivate(f Files) error {
+	dir := strings.TrimSuffix(stage, "/")
+	marker := stage + ".filegate-v8"
+	if err := f.Mkdir(dir, 0700); err == nil {
+		m, err := f.Open(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		if err = errors.Join(m.Sync(), m.Close(), f.Sync(dir), f.Sync(".filegate/.")); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	st, err := f.Stat(dir)
+	if err != nil {
+		return err
+	}
+	_, _, uid, _, _ := f.Identity(st)
+	if !st.IsDir() || st.Mode().Perm() != 0700 || uid != uint32(os.Geteuid()) {
+		return os.ErrPermission
+	}
+	m, err := f.Stat(marker)
+	if err != nil || !m.Mode().IsRegular() || m.Size() != 0 {
+		return ErrDamaged
+	}
+	return nil
+}
+
+// Remove only known, private work files. Unknown children prevent rmdir.
+func removeUpload(f Files, dir string) error {
+	for _, part := range []string{"/data/item", "/data", "/pending", "/record", ""} {
+		if err := f.Remove(dir+part, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// Start opens only Filegate's private work area. No state is needed for reads.
+// The work directory is exclusive. A restart cannot race an active writer.
+func (r *Root) Start(limits UploadLimits, now func() time.Time) error {
+	if r.Config.ReadOnly {
+		if limits.Count != 0 {
+			return ErrInvalid
+		}
+		return nil
+	}
+	if err := ensurePrivate(r.Files); err != nil {
+		return err
+	}
+	if limits.Count > 0 {
+		if limits.Bytes <= 0 || limits.Lifetime <= 0 {
+			return ErrInvalid
+		}
+		r.uploads = &uploads{UploadLimits: limits, now: now, active: make(map[string]*pending)}
+	}
+	dir, err := r.Files.Open(stage+".", os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	for {
+		names, err := dir.Readdirnames(64)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			id, ok := strings.CutPrefix(name, "tus-")
+			if !ok {
+				id = strings.TrimPrefix(id, "exec-")
+			}
+			if u, e := uuid.Parse(id); e != nil || u.String() != id {
+				continue
+			}
+			if !ok {
+				if strings.HasPrefix(name, "exec-") {
+					if e := r.Files.Remove(stage+name+"/item", false); e != nil && !errors.Is(e, os.ErrNotExist) {
+						return e
+					}
+				}
+				if err := r.Files.Remove(stage+name, false); err != nil {
+					return err
+				}
+				continue
+			}
+			if r.uploads != nil {
+				if err := r.restoreUpload(id); err != nil {
+					return fmt.Errorf("restore upload %s: %w", id, err)
+				}
+			}
+		}
+	}
+}
+func uploadDir(id string) string { return stage + "tus-" + id }
+func dataName(id string) string  { return uploadDir(id) + "/data/item" }
+
+func (r *Root) restoreUpload(id string) error {
+	dir := uploadDir(id)
+	f, err := r.Files.Open(dir+"/record", os.O_RDONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return removeUpload(r.Files, dir)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var rec record
+	d := json.NewDecoder(f)
+	d.DisallowUnknownFields()
+	if d.Decode(&rec) != nil || d.Decode(&struct{}{}) != io.EOF || rec.ID != id || rec.Offset < 0 || rec.Size < rec.Offset || rec.Expires.IsZero() || rec.Options.Overwrite {
+		return ErrDamaged
+	}
+	bind, err := r.Binding()
+	if err != nil {
+		return err
+	}
+	if bind != rec.Tree {
+		return fmt.Errorf("staged upload belongs to another tree")
+	}
+	if _, err = r.WriteTarget(string(rec.Path), rec.Options); err != nil {
+		return err
+	}
+	if _, err = NormalizeExecution(rec.Identity); err != nil {
+		return err
+	}
+	if !rec.Expires.After(r.uploads.now()) {
+		return removeUpload(r.Files, dir)
+	}
+	data, err := r.Files.ReopenUpload(dataName(id))
+	if errors.Is(err, os.ErrNotExist) && rec.Offset == rec.Size {
+		// A rename may have completed before the response. Never replay it.
+		return removeUpload(r.Files, dir)
+	}
+	if err != nil {
+		return err
+	}
+	defer data.Close()
+	st, err := data.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() < rec.Offset {
+		return ErrDamaged
+	}
+	if st.Size() > rec.Offset {
+		if err = data.Truncate(rec.Offset); err != nil {
+			return err
+		}
+	}
+	p, err := r.uploads.reserve(rec)
+	if err == nil {
+		p.mu.Unlock()
+	}
+	return err
+}
+func (u *uploads) reserve(rec record) (*pending, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.active) >= u.Count || rec.Size > u.Bytes-u.reserved {
+		return nil, ErrLimit
+	}
+	if u.active[rec.ID] != nil {
+		return nil, ErrConflict
+	}
+	p := &pending{record: rec}
+	p.mu.Lock()
+	u.active[rec.ID] = p
+	u.reserved += rec.Size
+	return p, nil
+}
+func (u *uploads) forget(p *pending) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.active, p.ID)
+	u.reserved -= p.Size
+	p.removed = true
+}
+
+// Data must be synced before advancing this record. An interrupted append
+// leaves an unacknowledged tail which is truncated before the next write.
+func (r *Root) save(rec record) error {
+	dir := uploadDir(rec.ID)
+	tmp := dir + "/pending"
+	f, err := r.Files.Open(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	err = json.NewEncoder(f).Encode(rec)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return r.Files.Rename(tmp, dir+"/record", true)
+}
+
+func (r *Root) CreateUpload(path string, size int64, o WriteOptions) (Upload, error) {
+	u := r.uploads
+	if u == nil {
+		return Upload{}, ErrDisabled
+	}
+	if size < 0 || size > r.MaxBytes {
+		return Upload{}, ErrLimit
+	}
+	path, err := r.WriteTarget(path, o)
+	if err != nil {
+		return Upload{}, err
+	}
+	if o.Overwrite {
+		return Upload{}, ErrInvalid
+	}
+	bind, err := r.Binding()
+	if err != nil {
+		return Upload{}, err
+	}
+	rec := record{Upload: Upload{ID: newID(), Size: size, Expires: u.now().Add(u.Lifetime).UTC()}, Tree: bind, Path: []byte(path), Identity: r.Execution(), Options: o}
+	p, err := u.reserve(rec)
+	if err != nil {
+		return Upload{}, err
+	}
+	defer p.mu.Unlock()
+	dir := uploadDir(rec.ID)
+	fs := r.Service().Files
+	if err = fs.Mkdir(dir, 0700); err != nil {
+		u.forget(p)
+		return Upload{}, err
+	}
+	done := false
+	defer func() {
+		if !done {
+			u.forget(p)
+			removeUpload(fs, dir)
+		}
+	}()
+	if err = fs.Mkdir(dir+"/data", 0700); err != nil {
+		return Upload{}, err
+	}
+	f, err := fs.Open(dataName(rec.ID), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return Upload{}, err
+	}
+	st, statErr := f.Stat()
+	if statErr != nil {
+		f.Close()
+		return Upload{}, statErr
+	}
+	_, _, rec.CreatorUID, rec.CreatorGID, _ = fs.Identity(st)
+	p.record = rec
+	if err = errors.Join(f.Sync(), f.Close()); err != nil {
+		return Upload{}, err
+	}
+	if err = fs.Sync(dir + "/data"); err != nil {
+		return Upload{}, err
+	}
+	if err = r.Service().save(rec); err != nil {
+		return Upload{}, err
+	}
+	if err = fs.Sync(stage + "."); err != nil {
+		return Upload{}, err
+	}
+	done = true
+	return rec.Upload, nil
+}
+func (r *Root) acquire(id string) (*pending, error) {
+	u := r.uploads
+	if u == nil {
+		return nil, ErrDisabled
+	}
+	u.mu.Lock()
+	p := u.active[id]
+	u.mu.Unlock()
+	if p == nil {
+		return nil, os.ErrNotExist
+	}
+	if !p.mu.TryLock() {
+		return nil, ErrBusy
+	}
+	if p.removed || !p.Expires.After(u.now()) {
+		p.mu.Unlock()
+		return nil, os.ErrNotExist
+	}
+	if !sameExecution(r.execution, p.Identity) {
+		p.mu.Unlock()
+		return nil, os.ErrPermission
+	}
+	return p, nil
+}
+func (r *Root) Upload(id string) (Upload, error) {
+	p, err := r.acquire(id)
+	if err != nil {
+		return Upload{}, err
+	}
+	defer p.mu.Unlock()
+	return p.Upload, nil
+}
+func (r *Root) Append(ctx context.Context, id string, offset, length int64, reader io.Reader) (Upload, error) {
+	p, err := r.acquire(id)
+	if err != nil {
+		return Upload{}, err
+	}
+	defer p.mu.Unlock()
+	if offset != p.Offset {
+		return p.Upload, ErrOffset
+	}
+	if length > p.Size-offset {
+		return p.Upload, ErrLimit
+	}
+	f, err := r.Files.Open(dataName(id), os.O_RDWR, 0)
+	if err != nil {
+		return p.Upload, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return p.Upload, err
+	}
+	if st.Size() < offset {
+		return p.Upload, ErrDamaged
+	}
+	if st.Size() > offset {
+		if err = f.Truncate(offset); err != nil {
+			return p.Upload, err
+		}
+	}
+	if _, err = f.Seek(offset, io.SeekStart); err != nil {
+		return p.Upload, err
+	}
+	body := contextReader{ctx, reader}
+	n, err := io.Copy(f, io.LimitReader(body, p.Size-offset))
+	if err == nil && length < 0 && n == p.Size-offset {
+		var extra [1]byte
+		count, e := io.ReadFull(body, extra[:])
+		if count != 0 {
+			return p.Upload, ErrLimit
+		}
+		if e != io.EOF {
+			return p.Upload, e
+		}
+	}
+	if err != nil {
+		return p.Upload, err
+	}
+	if length >= 0 && n != length {
+		return p.Upload, io.ErrUnexpectedEOF
+	}
+	if n == 0 {
+		return p.Upload, nil
+	}
+	if err = f.Sync(); err != nil {
+		return p.Upload, err
+	}
+	rec := p.record
+	rec.Offset += n
+	rec.Expires = r.uploads.now().Add(r.uploads.Lifetime).UTC()
+	err = r.save(rec)
+	if err == nil || errors.Is(err, ErrUncertain) {
+		p.record = rec
+	}
+	return p.Upload, err
+}
+
+func (r *Root) CommitUpload(id string) (Node, error) {
+	p, err := r.acquire(id)
+	if err != nil {
+		return Node{}, err
+	}
+	defer p.mu.Unlock()
+	if p.Offset != p.Size {
+		return Node{}, ErrConflict
+	}
+	name := dataName(id)
+	f, err := r.Files.Open(name, os.O_RDWR, 0)
+	if err != nil {
+		return Node{}, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return Node{}, err
+	}
+	if st.Size() != p.Size {
+		return Node{}, ErrDamaged
+	}
+	if err = r.chown(f, p.CreatorUID, p.CreatorGID); err != nil {
+		return Node{}, err
+	}
+	n, err := r.publish(name, string(p.Path), f, p.Options)
+	if err != nil {
+		current, check := r.Files.Stat(name)
+		if errors.Is(err, ErrUncertain) || check != nil || !os.SameFile(st, current) {
+			r.uploads.forget(p)
+			return Node{}, ErrUncertain
+		}
+		// A failed rename may have followed chmod/chown. Keep retries accessible.
+		if e := f.Chmod(0600); e != nil {
+			return Node{}, errors.Join(err, e)
+		}
+		return Node{}, err
+	}
+	r.uploads.forget(p)
+	if err = removeUpload(r.Files, uploadDir(id)); err != nil {
+		return Node{}, fmt.Errorf("%w: %v", ErrUncertain, err)
+	}
+	return n, nil
+}
+
+func (r *Root) AbortUpload(id string) error {
+	p, err := r.acquire(id)
+	if err != nil {
+		return err
+	}
+	defer p.mu.Unlock()
+	if err = removeUpload(r.Files, uploadDir(id)); err != nil {
+		return err
+	}
+	r.uploads.forget(p)
+	return nil
+}
+
+func (r *Root) Cleanup() error {
+	u := r.uploads
+	if u == nil {
+		return nil
+	}
+	u.mu.Lock()
+	list := make([]*pending, 0, len(u.active))
+	for _, p := range u.active {
+		list = append(list, p)
+	}
+	u.mu.Unlock()
+	var result error
+	for _, p := range list {
+		if !p.mu.TryLock() {
+			continue
+		}
+		if !p.removed && !p.Expires.After(u.now()) {
+			if err := removeUpload(r.Files, uploadDir(p.ID)); err != nil {
+				result = err
+			} else {
+				u.forget(p)
+			}
+		}
+		p.mu.Unlock()
+	}
+	return result
+}

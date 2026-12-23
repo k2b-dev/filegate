@@ -44,7 +44,7 @@ func NormalizeExecution(in *ExecutionIdentity) (*ExecutionIdentity, error) {
 }
 
 // WithExecution creates a request view. Close it only after all file operations
-// have finished. Locks, durable state and recovery remain owned by the root.
+// have finished. Upload coordination stays with the service.
 func (r *Root) WithExecution(ctx context.Context, identity *ExecutionIdentity) (*Root, func(), error) {
 	identity, err := NormalizeExecution(identity)
 	if err != nil {
@@ -74,8 +74,9 @@ func (r *Root) WithExecution(ctx context.Context, identity *ExecutionIdentity) (
 		close()
 		return nil, nil, fmt.Errorf("%w: execution adapter cannot enforce metadata permissions", ErrDisabled)
 	}
-	view := &Root{rootShared: base.rootShared, Config: base.Config, Files: files, State: base.State, MaxBytes: base.MaxBytes, SearchTopK: base.SearchTopK, control: base, execution: identity}
-	return view, close, nil
+	view := *base
+	view.Files, view.control, view.execution = files, base, identity
+	return &view, close, nil
 }
 
 func (r *Root) Execution() *ExecutionIdentity {

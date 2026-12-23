@@ -6,8 +6,7 @@ package filesystem
 import (
 	"errors"
 	"fmt"
-	"github.com/google/uuid"
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"golang.org/x/sys/unix"
 	"io"
 	"os"
@@ -17,7 +16,7 @@ import (
 )
 
 type Files struct {
-	lock           *os.File
+	workers        chan struct{}
 	root           *os.File
 	private        *os.File
 	privateDev     uint64
@@ -31,12 +30,9 @@ func Open(p string) (*Files, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &Files{root: os.NewFile(uintptr(fd), p)}, nil
+	return &Files{workers: make(chan struct{}, 32), root: os.NewFile(uintptr(fd), p)}, nil
 }
 func (f *Files) Close() error {
-	if f.lock != nil {
-		f.lock.Close()
-	}
 	if f.private != nil {
 		f.private.Close()
 	}
@@ -48,7 +44,10 @@ func (f *Files) parent(p string) (*os.File, string, error) {
 	}
 	parts := strings.Split(p, "/")
 	base := f.root
-	if f.private != nil && strings.HasPrefix(p, ".filegate/") {
+	if strings.HasPrefix(p, ".filegate/") {
+		if f.private == nil {
+			return nil, "", os.ErrPermission
+		}
 		base = f.private
 		parts = parts[1:]
 	}
@@ -99,13 +98,18 @@ func (f *Files) Open(p string, flag int, mode os.FileMode) (*os.File, error) {
 		return nil, e
 	}
 	defer dir.Close()
-	fd, e := unix.Openat(int(dir.Fd()), name, flag|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, domain.UnixMode(mode))
+	// Inspect a pinned descriptor before opening content, including device nodes.
+	flags := flag | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	if flag&unix.O_CREAT == 0 {
+		flags = unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	}
+	fd, e := unix.Openat(int(dir.Fd()), name, flags, domain.UnixMode(mode))
 	if e != nil {
 		return nil, e
 	}
 	o := os.NewFile(uintptr(fd), p)
 	st, e := o.Stat()
-	if e != nil || (!st.Mode().IsRegular() && !st.IsDir()) {
+	if e != nil || (flag&unix.O_PATH == 0 && !st.Mode().IsRegular() && !st.IsDir()) {
 		o.Close()
 		if e == nil {
 			e = os.ErrInvalid
@@ -118,6 +122,14 @@ func (f *Files) Open(p string, flag int, mode os.FileMode) (*os.File, error) {
 			o.Close()
 			return nil, os.ErrPermission
 		}
+	}
+	if flag&(unix.O_CREAT|unix.O_PATH) == 0 {
+		defer o.Close()
+		fd, e = unix.Open(fmt.Sprintf("/proc/self/fd/%d", fd), flag|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		if e != nil {
+			return nil, e
+		}
+		return os.NewFile(uintptr(fd), p), nil
 	}
 	return o, nil
 }
@@ -158,13 +170,13 @@ func (f *Files) Rename(a, b string, replace bool) error {
 	if f.searchOnly {
 		return nil
 	}
-	if e = bd.Sync(); e != nil {
-		return e
+	if e = errors.Join(bd.Sync(), ad.Sync()); e != nil {
+		return fmt.Errorf("%w: %v", domain.ErrUncertain, e)
 	}
-	return ad.Sync()
+	return nil
 }
 func (f *Files) Remove(p string, recursive bool) error {
-	privateCleanup := f.private != nil && strings.HasPrefix(p, ".filegate/staging/")
+	privateCleanup := f.private != nil && strings.HasPrefix(p, ".filegate/filegate-v8/")
 	return f.remove(p, recursive, privateCleanup)
 }
 
@@ -248,49 +260,11 @@ func (f *Files) Sync(p string) error {
 	defer o.Close()
 	return o.Sync()
 }
-func (f *Files) ID(o *os.File) (string, error) {
-	b := make([]byte, 16)
-	n, e := unix.Fgetxattr(int(o.Fd()), "user.filegate.id", b)
-	if errors.Is(e, unix.ENODATA) || errors.Is(e, unix.ERANGE) || n != 16 && e == nil {
-		return "", os.ErrNotExist
-	}
-	if e != nil {
-		return "", e
-	}
-	u, e := uuid.FromBytes(b)
-	if e != nil || u == uuid.Nil {
-		return "", os.ErrNotExist
-	}
-	return u.String(), nil
-}
-func (f *Files) SetID(o *os.File, id string) error {
-	u, e := uuid.Parse(id)
-	if e != nil {
-		return e
-	}
-	return unix.Fsetxattr(int(o.Fd()), "user.filegate.id", u[:], 0)
-}
 func (f *Files) Identity(st os.FileInfo) (uint64, uint64, uint32, uint32, uint64) {
 	s := st.Sys().(*syscall.Stat_t)
 	return uint64(s.Dev), s.Ino, s.Uid, s.Gid, uint64(s.Nlink)
 }
 
-// ChangeTime exposes the kernel change timestamp without another filesystem read.
-func (f *Files) ChangeTime(st os.FileInfo) (int64, int64) {
-	s := st.Sys().(*syscall.Stat_t)
-	return int64(s.Ctim.Sec), int64(s.Ctim.Nsec)
-}
-func (f *Files) Clone(src, dst *os.File) (bool, error) {
-	e := unix.IoctlFileClone(int(dst.Fd()), int(src.Fd()))
-	if e == nil {
-		return true, nil
-	}
-	if !errors.Is(e, unix.EOPNOTSUPP) && !errors.Is(e, unix.EXDEV) && !errors.Is(e, unix.EINVAL) && !errors.Is(e, unix.ENOTTY) {
-		return false, e
-	}
-	_, e = io.Copy(dst, src)
-	return false, e
-}
 func (f *Files) Capacity() (string, uint64, uint64, error) {
 	var s unix.Statfs_t
 	e := unix.Fstatfs(int(f.root.Fd()), &s)
@@ -305,32 +279,72 @@ func (f *Files) Capacity() (string, uint64, uint64, error) {
 	return fmt.Sprint(dev), s.Blocks * uint64(s.Bsize), s.Bavail * uint64(s.Bsize), nil
 }
 
-func (f *Files) SecurePrivate() error {
-	file, e := f.Open(".filegate", os.O_RDONLY, 0)
-	if e != nil {
-		return e
+// AttachStage pins an existing, exclusively owned directory outside the exported tree.
+func (f *Files) AttachStage(dir string) error {
+	stage, err := Open(dir)
+	if err != nil {
+		return err
 	}
-	st, e := file.Stat()
-	if e != nil {
-		file.Close()
-		return e
+	defer func() {
+		if stage != nil {
+			stage.Close()
+		}
+	}()
+	st, err := stage.root.Stat()
+	if err != nil {
+		return err
 	}
-	_, _, uid, _, _ := f.Identity(st)
-	if !st.IsDir() || uid != uint32(os.Geteuid()) || st.Mode().Perm() != 0700 {
-		file.Close()
-		return fmt.Errorf(".filegate must be private and daemon-owned")
+	dev, ino, uid, _, _ := f.Identity(st)
+	root, err := f.root.Stat()
+	if err != nil {
+		return err
 	}
-	f.private = file
-	f.privateDev, f.privateIno, _, _, _ = f.Identity(st)
-	// NFS exclusive flock requires a writable regular file, not a directory fd.
-	lock, e := f.Open(".filegate/LOCK", os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return e
+	rootDev, rootIno, _, _, _ := f.Identity(root)
+	if dev != rootDev || ino == rootIno || st.Mode().Perm() != 0700 || uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("staging_dir must be separate, on the same filesystem, daemon-owned and 0700")
 	}
-	if e = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); e != nil {
-		lock.Close()
-		return fmt.Errorf("root already in use: %w", e)
+	var a, b unix.Statx_t
+	for fd, out := range map[uintptr]*unix.Statx_t{f.root.Fd(): &a, stage.root.Fd(): &b} {
+		if err := unix.Statx(int(fd), "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID, out); err != nil {
+			return err
+		}
 	}
-	f.lock = lock
+	if a.Mnt_id != b.Mnt_id {
+		return domain.ErrCrossDevice
+	}
+	if err = unix.Flock(int(stage.root.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("staging_dir unavailable: %w", err)
+	}
+	f.private, f.privateDev, f.privateIno = stage.root, dev, ino
+	stage = nil
 	return nil
+}
+
+func (f *Files) SetWorkerLimit(n int) { f.workers = make(chan struct{}, n) }
+
+// ReopenUpload restores service access if a crash happened between final
+// chmod and rename. Only touch a private, singly linked, pinned data file.
+func (f *Files) ReopenUpload(p string) (*os.File, error) {
+	if f.private == nil || !strings.HasPrefix(p, ".filegate/filegate-v8/tus-") || !strings.HasSuffix(p, "/data/item") {
+		return nil, os.ErrInvalid
+	}
+	pinned, err := f.Open(p, unix.O_PATH, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer pinned.Close()
+	st, err := pinned.Stat()
+	if err != nil {
+		return nil, err
+	}
+	_, _, _, _, links := f.Identity(st)
+	if !st.Mode().IsRegular() || links != 1 {
+		return nil, domain.ErrDamaged
+	}
+	if st.Mode().Perm() != 0600 {
+		if err = unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", pinned.Fd()), 0600); err != nil {
+			return nil, err
+		}
+	}
+	return f.Open(p, os.O_RDWR, 0)
 }

@@ -119,9 +119,6 @@ func (r *Root) aclFile(p string, scope ACLScope) (*os.File, string, error) {
 	if e != nil {
 		return nil, "", e
 	}
-	if e = r.guard(); e != nil {
-		return nil, "", e
-	}
 	f, e := r.openMetadata(p)
 	if e != nil {
 		return nil, "", e
@@ -143,8 +140,6 @@ func (r *Root) GetACL(p string, scope ACLScope) (ACL, error) {
 	if scope != AccessACL && scope != DefaultACL {
 		return ACL{}, fmt.Errorf("%w: scope must be access or default", ErrInvalidACL)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	f, _, e := r.aclFile(p, scope)
 	if e != nil {
 		return ACL{}, e
@@ -158,9 +153,10 @@ func (r *Root) SetACL(p string, scope ACLScope, acl ACL) (ACL, error) {
 	if e != nil {
 		return ACL{}, e
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	f, p, e := r.aclFile(p, scope)
+	if _, err := r.mutable(p); err != nil {
+		return ACL{}, err
+	}
+	f, _, e := r.aclFile(p, scope)
 	if e != nil {
 		return ACL{}, e
 	}
@@ -189,21 +185,13 @@ func (r *Root) SetACL(p string, scope ACLScope, acl ACL) (ACL, error) {
 	if e = f.Sync(); e != nil {
 		return ACL{}, e
 	}
-	if scope == AccessACL {
-		n, e := r.node(p, true)
-		if e != nil {
-			return ACL{}, e
-		}
-		if e = r.indexNode(n); e != nil {
-			return ACL{}, e
-		}
-	}
 	return r.Files.GetACL(f, scope)
 }
 
 func (r *Root) ClearDefaultACL(p string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if _, err := r.mutable(p); err != nil {
+		return err
+	}
 	f, _, e := r.aclFile(p, DefaultACL)
 	if e != nil {
 		return e

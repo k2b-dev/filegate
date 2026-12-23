@@ -4,10 +4,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 )
 
 // ExecutionHeader is accepted only on backend-authenticated operations. Direct
@@ -36,33 +35,4 @@ func requestExecution(r *http.Request) (*domain.ExecutionIdentity, error) {
 		return nil, domain.ErrInvalid
 	}
 	return domain.NormalizeExecution(&domain.ExecutionIdentity{UID: *wire.UID, GID: *wire.GID, Groups: wire.Groups})
-}
-
-func sameExecution(a, b *domain.ExecutionIdentity) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.UID == b.UID && a.GID == b.GID && slices.Equal(a.Groups, b.Groups)
-}
-
-func executionAdminRoute(pattern string) bool {
-	switch pattern {
-	case "GET /v1/roots/{root}", "GET /v1/roots/{root}/index", "GET /v1/roots/{root}/stats", "POST /v1/roots/{root}/index/rebuild", "POST /v1/roots/{root}/stats/refresh", "POST /v1/roots/{root}/versions/prune":
-		return true
-	}
-	return false
-}
-
-func checkSessionExecution(root *domain.Root, id string, execution *domain.ExecutionIdentity, exact bool) error {
-	if execution == nil && !exact {
-		return nil
-	}
-	s, err := root.Session(id)
-	if err != nil {
-		return err
-	}
-	if !sameExecution(s.Execution, execution) {
-		return errHTTP{http.StatusForbidden, "execution_mismatch"}
-	}
-	return nil
 }

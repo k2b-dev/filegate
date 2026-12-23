@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"golang.org/x/sys/unix"
 )
 
@@ -55,13 +55,14 @@ func executionFixture(t testing.TB) (*Files, *executionFiles) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { f.Close() })
-	if err = f.Mkdir(".filegate", 0700); err != nil {
+	stage := t.TempDir()
+	if err = os.Chmod(stage, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.SecurePrivate(); err != nil {
+	if err = f.AttachStage(stage); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.Mkdir(".filegate/staging", 0700); err != nil {
+	if err = f.Mkdir(".filegate/filegate-v8", 0700); err != nil {
 		t.Fatal(err)
 	}
 	scope, closeScope, err := f.WithExecution(context.Background(), 12345, 12345, []uint32{12346})
@@ -118,13 +119,13 @@ func TestExecutionPublicationAndMetadata(t *testing.T) {
 	must(err)
 	must(target.Chown(12345, 12345))
 	target.Close()
-	stage, err := f.Open(".filegate/staging/content", os.O_CREATE|os.O_WRONLY, 0600)
+	stage, err := f.Open(".filegate/filegate-v8/content", os.O_CREATE|os.O_WRONLY, 0600)
 	must(err)
 	_, err = stage.WriteString("data")
 	must(err)
 	must(stage.Chown(12345, 12345))
 	stage.Close()
-	must(e.Rename(".filegate/staging/content", "target/file", false))
+	must(e.Rename(".filegate/filegate-v8/content", "target/file", false))
 	leaf, err := e.Open("target/file", os.O_RDONLY, 0)
 	must(err)
 	if err = e.Chown(leaf, 0, 0); !errors.Is(err, os.ErrPermission) {
@@ -132,19 +133,19 @@ func TestExecutionPublicationAndMetadata(t *testing.T) {
 	}
 	must(e.Chmod(leaf, 0640))
 	leaf.Close()
-	must(e.Rename("target/file", ".filegate/staging/deleted", false))
+	must(e.Rename("target/file", ".filegate/filegate-v8/deleted", false))
 	if _, err = f.Stat("target/file"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("quarantine original: %v", err)
 	}
-	must(f.Remove(".filegate/staging/deleted", false))
+	must(f.Remove(".filegate/filegate-v8/deleted", false))
 	// Destination permission is checked at the actual rename syscall.
-	stage, err = f.Open(".filegate/staging/denied", os.O_CREATE|os.O_WRONLY, 0600)
+	stage, err = f.Open(".filegate/filegate-v8/denied", os.O_CREATE|os.O_WRONLY, 0600)
 	must(err)
 	stage.Close()
-	if err = e.Rename(".filegate/staging/denied", "no-write", false); !errors.Is(err, os.ErrPermission) {
+	if err = e.Rename(".filegate/filegate-v8/denied", "no-write", false); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("denied publication: %v", err)
 	}
-	if _, err = f.Stat(".filegate/staging/denied"); err != nil {
+	if _, err = f.Stat(".filegate/filegate-v8/denied"); err != nil {
 		t.Fatalf("failed publication lost stage: %v", err)
 	}
 }
@@ -169,7 +170,7 @@ func TestExecutionACLAndPrivateAlias(t *testing.T) {
 		t.Fatalf("actor ACL mutation: %v", err)
 	}
 	// Move the private directory externally: inode checks still reject its alias.
-	must(os.Rename(filepath.Join(f.root.Name(), ".filegate"), filepath.Join(f.root.Name(), "alias")))
+	must(os.Rename(f.private.Name(), filepath.Join(f.root.Name(), "alias")))
 	if _, err = e.MetadataOpen("alias"); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("private alias: %v", err)
 	}
@@ -239,10 +240,10 @@ func TestExecutionBoundedCapacity(t *testing.T) {
 			closeScope()
 		}
 	}()
-	for i := 0; i < cap(workers); i++ {
+	for i := 0; i < cap(f.workers); i++ {
 		_, closeScope, err := f.WithExecution(context.Background(), 12345, 12345, nil)
 		if errors.Is(err, domain.ErrExecutionCapacity) {
-			if i != cap(workers)-1 {
+			if i != cap(f.workers)-1 {
 				t.Fatalf("capacity reached early at %d", i)
 			}
 			return

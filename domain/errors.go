@@ -2,12 +2,8 @@ package domain
 
 import "fmt"
 
-// Specific conflicts retain ErrConflict classification for domain callers while
-// allowing HTTP clients to distinguish an occupied path from key misuse.
-var (
-	ErrPathConflict        = fmt.Errorf("%w: target path already exists", ErrConflict)
-	ErrIdempotencyConflict = fmt.Errorf("%w: idempotency key was already used with different parameters", ErrConflict)
-)
+var ErrPathConflict = fmt.Errorf("%w: target path already exists", ErrConflict)
+var ErrUncertain = fmt.Errorf("operation may already have taken effect")
 
 // Preserve the confirmed target collision's filesystem cause for domain callers.
 func pathConflict(err error) error {

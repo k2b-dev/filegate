@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"reflect"
 	"strconv"
 )
 
@@ -124,16 +125,6 @@ func (r *Root) parentPermissions(p string) (os.FileInfo, ACL, error) {
 	return st, a, e
 }
 
-// makeDirectory shares private preparation and publication with explicit Mkdir.
-// Callers already hold the root lock and have validated ownership options.
-func (r *Root) makeDirectory(p string, o *Ownership) error {
-	_, err := r.mkdir(p, DirectoryOptions{Ownership: o})
-	if errors.Is(err, ErrPathConflict) {
-		return os.ErrExist
-	}
-	return err
-}
-
 // preparePublication replaces staging metadata with destination metadata before
 // rename. Renaming an inode does not trigger directory ACL or group inheritance.
 func (r *Root) preparePublication(p string, f *os.File, exists bool, o *Ownership, explicitACL *ACL) error {
@@ -214,7 +205,19 @@ func (r *Root) preparePublication(p string, f *os.File, exists bool, o *Ownershi
 		n, _ := strconv.ParseUint(o.Mode, 8, 32)
 		mode = FileMode(uint32(n))
 	}
-	return r.chmod(f, mode)
+	if e := r.chmod(f, mode); e != nil {
+		return e
+	}
+	if !aclUnsupported {
+		got, e := r.Files.GetACL(f, AccessACL)
+		if e != nil {
+			return e
+		}
+		if !reflect.DeepEqual(got, aclWithMode(acl, mode)) {
+			return os.ErrPermission
+		}
+	}
+	return nil
 }
 
 func inheritACL(a ACL, mode os.FileMode) ACL {
@@ -287,16 +290,11 @@ func aclMode(a ACL) os.FileMode {
 }
 
 func (r *Root) SetOwnership(p string, o *Ownership) (Node, error) {
-	p, e := CleanPath(p)
+	p, e := r.mutable(p)
 	if e != nil {
 		return Node{}, e
 	}
 	if e = validateOwnership(o); e != nil {
-		return Node{}, e
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if e = r.guard(); e != nil {
 		return Node{}, e
 	}
 	f, e := r.openMetadata(p)
@@ -310,9 +308,5 @@ func (r *Root) SetOwnership(p string, o *Ownership) (Node, error) {
 	if e = f.Sync(); e != nil {
 		return Node{}, e
 	}
-	n, e := r.node(p, true)
-	if e == nil {
-		e = r.indexNode(n)
-	}
-	return n, e
+	return r.describeFile(p, f)
 }

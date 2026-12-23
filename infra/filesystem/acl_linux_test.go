@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"golang.org/x/sys/unix"
 )
 

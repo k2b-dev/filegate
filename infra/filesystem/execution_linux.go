@@ -21,14 +21,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"golang.org/x/sys/unix"
 )
 
 const workerMarker = "--filegate-execution-worker"
 const packetLimit = 64 << 10
-
-var workers = make(chan struct{}, 32)
 
 type executionRequest struct {
 	Op         string          `json:"op"`
@@ -47,8 +45,7 @@ type executionRequest struct {
 	PrivateIno uint64          `json:"privateIno,omitempty"`
 }
 
-// Worker requests carry Linux path bytes, including names loaded from durable
-// identity claims. This private protocol must not sanitize them through JSON.
+// Worker requests preserve arbitrary Linux filename bytes across JSON.
 type executionRequestJSON executionRequest
 
 func (q executionRequest) MarshalJSON() ([]byte, error) {
@@ -192,14 +189,14 @@ func (f *Files) WithExecution(ctx context.Context, uid, gid uint32, groups []uin
 		return nil, nil, err
 	}
 	select {
-	case workers <- struct{}{}:
+	case f.workers <- struct{}{}:
 	default:
 		return nil, nil, fmt.Errorf("unix execution capacity: %w", domain.ErrExecutionCapacity)
 	}
 	release := true
 	defer func() {
 		if release {
-			<-workers
+			<-f.workers
 		}
 	}()
 	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
@@ -237,7 +234,7 @@ func (f *Files) WithExecution(ctx context.Context, uid, gid uint32, groups []uin
 	}
 	e := &executionFiles{Files: f, conn: conn, cmd: cmd, done: make(chan struct{}), uid: uid, gid: gid}
 	release = false
-	go func() { _ = cmd.Wait(); <-workers; close(e.done) }()
+	go func() { _ = cmd.Wait(); <-f.workers; close(e.done) }()
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -338,6 +335,13 @@ func (e *executionFiles) MetadataOpen(p string) (*os.File, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() && !st.IsDir() {
+		return nil, os.ErrInvalid
+	}
 	fd, err := unix.Open("/proc/self/fd/"+strconv.FormatUint(uint64(f.Fd()), 10), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -345,7 +349,7 @@ func (e *executionFiles) MetadataOpen(p string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), p), nil
 }
 func (e *executionFiles) Stat(p string) (os.FileInfo, error) {
-	f, err := e.MetadataOpen(p)
+	f, err := e.Open(p, unix.O_PATH, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +425,20 @@ func (e *executionFiles) Rename(a, b string, replace bool) error {
 		}
 		return e.Files.Sync(path.Dir(a))
 	}
-	bridge := ".filegate/staging/exec-" + uuid.NewString()
+	// A resumable upload already has a dedicated private directory. Keep
+	// its inode at the recorded location until the final rename, even on crash.
+	if strings.HasPrefix(a, ".filegate/filegate-v8/tus-") && strings.HasSuffix(a, "/data/item") {
+		dir, err := e.Files.Open(path.Dir(a), os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		if err = dir.Chown(int(e.uid), int(e.gid)); err != nil {
+			return err
+		}
+		return e.publish(dir, a, b, replace)
+	}
+	bridge := ".filegate/filegate-v8/exec-" + uuid.NewString()
 	if err := e.Files.Mkdir(bridge, 0700); err != nil {
 		return err
 	}
@@ -442,16 +459,13 @@ func (e *executionFiles) Rename(a, b string, replace bool) error {
 		if err = e.Files.Rename(a, item, false); err != nil {
 			return err
 		}
-		_, _, err = e.call(executionRequest{Op: "publish", Target: b, Replace: replace}, directory)
-		if err != nil {
-			if _, check := e.Files.Stat(item); check == nil {
-				_ = e.Files.Rename(item, a, false)
+		err = e.publish(directory, item, b, replace)
+		if err != nil && !errors.Is(err, domain.ErrUncertain) {
+			if rollback := e.Files.Rename(item, a, false); rollback != nil {
+				return errors.Join(err, rollback)
 			}
-			return err
 		}
-		if err = e.Files.Sync(path.Dir(b)); err != nil {
-			return err
-		}
+		return err
 	} else {
 		_, _, err = e.call(executionRequest{Op: "quarantine", Path: a}, directory)
 		if err != nil {
@@ -465,6 +479,20 @@ func (e *executionFiles) Rename(a, b string, replace bool) error {
 		}
 	}
 	return directory.Sync()
+}
+
+func (e *executionFiles) publish(dir *os.File, item, target string, replace bool) error {
+	_, _, err := e.call(executionRequest{Op: "publish", Target: target, Replace: replace}, dir)
+	if err != nil {
+		if _, check := e.Files.Stat(item); check != nil {
+			return fmt.Errorf("%w: %v", domain.ErrUncertain, err)
+		}
+		return err
+	}
+	if err = errors.Join(e.Files.Sync(path.Dir(target)), dir.Sync()); err != nil {
+		return fmt.Errorf("%w: %v", domain.ErrUncertain, err)
+	}
+	return nil
 }
 
 // RunExecutionWorker handles the private worker entry point before CLI or test
