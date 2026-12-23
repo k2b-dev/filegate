@@ -16,7 +16,7 @@ import type {
   Upload,
   WriteOptions,
 } from "./types.js";
-import { checked, FilegateError } from "./utils.js";
+import { checked, FilegateError, streamOptions } from "./utils.js";
 export type * from "./types.js";
 export { FilegateError } from "./utils.js";
 
@@ -80,7 +80,7 @@ export class Filegate {
     if (this.execution) headers.set("X-Filegate-Execution", this.execution);
     const timeout = this.config.timeoutMs;
     const signal = init.signal ?? (timeout === undefined ? undefined : AbortSignal.timeout(timeout));
-    return this.request(url, { ...init, method, headers, signal, redirect: "error", credentials: "omit" });
+    return this.request(url, { ...init, ...streamOptions(init.body), method, headers, signal, redirect: "error", credentials: "omit" });
   }
 
   private async json<T>(method: string, route: string, query?: Query, data?: unknown): Promise<T> {

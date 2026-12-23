@@ -1,5 +1,6 @@
 /** No backend credentials are needed in this module. */
-export { putDirect } from "./utils.js";
+import { retryAfter, FilegateError } from "./utils.js";
+export { FilegateError, putDirect } from "./utils.js";
 
 export interface Source {
   size: number;
@@ -20,8 +21,30 @@ export interface ResumeOptions {
   chunkSize?: number;
   idleMs?: number;
   retryDelaysMs?: readonly number[];
-  renew?: () => Promise<string>;
+  renew?: (signal?: AbortSignal) => Promise<string>;
   progress?: (sent: number, confirmed: number) => void;
+}
+
+export class TransferError extends Error {
+  readonly retryable: boolean;
+
+  constructor(readonly status: number, readonly retryAfterMs = 0) {
+    super("Upload stopped (HTTP " + status + ")");
+    this.retryable = status >= 500 || [0, 408, 409, 423, 429].includes(status);
+  }
+}
+
+function renewLink(renew: NonNullable<ResumeOptions["renew"]>, signal?: AbortSignal) {
+  if (!signal) return renew();
+  return new Promise<string>((resolve, reject) => {
+    signal.throwIfAborted();
+    const cancel = () => reject(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return renew(signal);
+    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", cancel));
+  });
 }
 
 interface Reply {
@@ -148,18 +171,28 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
       probe = false;
       continue;
     }
-    if (attempts >= retry.length) throw new Error("Upload retry limit reached (HTTP " + status + ")");
-    let ms = retry[attempts++];
-    if (status === 401 && options.renew) {
-      url = await options.renew();
-      ms = 0;
-    } else if (status < 500 && ![0, 408, 409, 423, 429].includes(status)) {
-      throw new Error("Upload rejected (HTTP " + status + ")");
+    let failure: TransferError | undefined = new TransferError(status, retryAfter(result.header("Retry-After")));
+    while (status === 401 && options.renew && attempts < retry.length) {
+      const ms = retry[attempts++];
+      try {
+        url = await renewLink(options.renew, options.signal);
+        failure = undefined;
+        break;
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (error instanceof FilegateError) failure = new TransferError(error.status, error.retryAfterMs);
+        else if (error instanceof TransferError) failure = error;
+        else if (error instanceof TypeError || (error instanceof Error && error.name === "TimeoutError"))
+          failure = new TransferError(0);
+        else throw error;
+        if (!failure.retryable || attempts >= retry.length || failure.retryAfterMs > 2147483647) throw failure;
+        await pause(Math.max(ms, failure.retryAfterMs), options.signal);
+      }
     }
-    const after = Number(result.header("Retry-After"));
-    if (Number.isFinite(after)) ms = Math.max(ms, after * 1000);
-    if (ms > 2147483647) throw new Error("Retry later");
-    await pause(ms, options.signal);
+    if (failure) {
+      if (!failure.retryable || attempts >= retry.length || failure.retryAfterMs > 2147483647) throw failure;
+      await pause(Math.max(retry[attempts++], failure.retryAfterMs), options.signal);
+    }
     probe = true;
   }
 }

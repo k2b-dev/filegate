@@ -32,11 +32,13 @@ export async function daemon(browserOrigin) {
     }
     throw Error("Filegate failed to start");
   }
-  async function stop() {
+  async function stop(signal = "SIGTERM") {
     if (child && child.exitCode === null && !child.signalCode) {
       const exit = once(child, "exit");
-      child.kill("SIGTERM");
-      assert.equal((await exit)[0], 0);
+      child.kill(signal);
+      const [code, killed] = await exit;
+      if (signal === "SIGKILL") assert.equal(killed, signal);
+      else assert.equal(code, 0);
     }
   }
   try {

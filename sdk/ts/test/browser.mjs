@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { Filegate, entryPath } from "../dist/index.js";
+import { putDirect } from "../dist/browser.js";
 import { daemon } from "./daemon.mjs";
 
 const site = createServer(async (req, res) => {
@@ -20,6 +21,13 @@ try {
   const origin = "http://127.0.0.1:" + site.address().port;
   service = await daemon(origin);
   const files = new Filegate({ baseUrl: service.origin, token: service.token });
+  const stream = () => new Blob(["stream"]).stream();
+  await files.write("backend-stream", stream());
+  const streamLink = await files.directUpload("direct-stream", 6);
+  await putDirect(streamLink.url, stream());
+  for (const name of ["backend-stream", "direct-stream"]) {
+    assert.equal(await (await files.read(name)).text(), "stream");
+  }
   browser = await chromium.launch({ executablePath: process.env.CHROME });
   const page = await browser.newPage();
   await page.goto(origin);
@@ -55,7 +63,7 @@ try {
           await resume(url, file, {
             source: sourceOf(file),
             chunkSize: 4,
-            renew: interrupt ? undefined : window.renewLink,
+            renew: interrupt ? undefined : () => window.renewLink(),
             signal: controller.signal,
             progress(sent, confirmed) {
               progress.push([sent, confirmed]);
@@ -99,13 +107,45 @@ try {
   await files.move("copy", "moved");
   assert.equal((await files.search(".", "move")).items.length, 1);
   await files.remove("shared", true);
+  const rotated = await files.createUpload("rotated", 3);
   await service.stop();
-  await writeFile(service.base + "/token", randomBytes(32).toString("hex"));
+  const nextToken = randomBytes(32).toString("hex");
+  await writeFile(service.base + "/token", nextToken);
   await service.start();
   assert.equal(
     await page.evaluate(async (url) => (await fetch(url, { credentials: "omit" })).status, link.url),
     401,
   );
+  const next = new Filegate({ baseUrl: service.origin, token: nextToken });
+  const renewed = await next.renew(rotated.id);
+  await page.evaluate(async ({ old, fresh }) => {
+    const { resume, FilegateError } = await import("/browser.js");
+    const abort = new AbortController();
+    try {
+      await resume(old, new Blob(["abc"]), {
+        signal: abort.signal,
+        renew: (signal) => {
+          if (signal !== abort.signal) throw Error("missing signal");
+          abort.abort("cancel");
+          return new Promise(() => {});
+        },
+      });
+      throw Error("missing cancellation");
+    } catch (e) {
+      if (e !== "cancel") throw e;
+    }
+    let attempts = 0;
+    await resume(old, new Blob(["abc"]), {
+      retryDelaysMs: [0, 0],
+      renew: async () => {
+        if (++attempts === 1) throw new FilegateError(423, { error: "busy", message: "busy" });
+        return fresh;
+      },
+    });
+    if (attempts !== 2) throw Error("unexpected renewal count");
+  }, { old: rotated.url, fresh: renewed.url });
+  await next.commit(rotated.id);
+  assert.equal(await (await next.read("rotated")).text(), "abc");
   console.log(
     "Chromium: PUT, HEAD, Range, tus progress, cancel, restart, resume, commit and TS backend passed",
   );

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	api "github.com/k2b-dev/filegate/v8/api/v1"
 	"github.com/k2b-dev/filegate/v8/domain"
@@ -55,6 +56,7 @@ type Error struct {
 	Status        int
 	Code, Message string
 	Completed     int
+	RetryAfter    time.Duration
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("filegate %d %s: %s", e.Status, e.Code, e.Message) }
@@ -126,7 +128,7 @@ func check(res *http.Response) error {
 	}
 	var e api.Error
 	_ = json.NewDecoder(res.Body).Decode(&e)
-	return &Error{res.StatusCode, e.Error, e.Message, e.Completed}
+	return &Error{Status: res.StatusCode, Code: e.Error, Message: e.Message, Completed: e.Completed, RetryAfter: retryAfter(res)}
 }
 
 func response[T any](res *http.Response, err error) (T, error) {

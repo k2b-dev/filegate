@@ -62,3 +62,66 @@ func TestTransferErrorsOmitSignedURL(t *testing.T) {
 		t.Fatal("unredacted error")
 	}
 }
+
+func TestRenewalAndTypedFailure(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/expired" {
+			w.WriteHeader(401)
+			return
+		}
+		w.Header().Set("Tus-Resumable", "1.0.0")
+		w.Header().Set("Upload-Offset", "0")
+		w.Header().Set("Upload-Length", "0")
+	}))
+	defer s.Close()
+	for _, status := range []int{403, 404, 423, 503} {
+		calls := 0
+		err := Resume(context.Background(), s.URL+"/expired", strings.NewReader(""), 0, TransferOptions{
+			RetryDelays: []time.Duration{0, 0},
+			Renew: func(context.Context) (string, error) {
+				calls++
+				if calls == 1 {
+					return "", &Error{Status: status}
+				}
+				return s.URL, nil
+			},
+		})
+		if status == 423 || status == 503 {
+			if calls != 2 || err != nil {
+				t.Fatal(status, calls, err)
+			}
+		} else if failure, ok := err.(*TransferError); !ok || failure.Retryable || failure.Status != status || calls != 1 {
+			t.Fatal(status, calls, err)
+		}
+	}
+}
+
+type earlyResponse struct{ body io.ReadCloser }
+
+func (e *earlyResponse) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := &http.Response{StatusCode: 200, Header: make(http.Header), Body: http.NoBody}
+	if req.Method == "HEAD" {
+		r.Header.Set("Tus-Resumable", "1.0.0")
+		r.Header.Set("Upload-Length", "3")
+		r.Header.Set("Upload-Offset", "0")
+	} else {
+		e.body = req.Body
+		r.StatusCode = 403
+	}
+	return r, nil
+}
+func TestEarlyResponseFencesProgress(t *testing.T) {
+	transport := new(earlyResponse)
+	err := Resume(context.Background(), "https://example.org/link", strings.NewReader("abc"), 3, TransferOptions{HTTP: &http.Client{Transport: transport}, Progress: func(sent, confirmed int64) {
+		if sent != 0 {
+			t.Errorf("late progress %d", sent)
+		}
+	}})
+	if err == nil || transport.body == nil {
+		t.Fatal(err)
+	}
+	defer transport.body.Close()
+	if n, e := transport.body.Read(make([]byte, 3)); n != 0 || e != io.ErrClosedPipe {
+		t.Fatal(n, e)
+	}
+}

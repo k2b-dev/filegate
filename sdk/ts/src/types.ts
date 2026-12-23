@@ -12,6 +12,9 @@ export interface Node {
   modified: string;
 }
 export interface Page {
+  incomplete?: boolean;
+  reason?: "permission" | "limit" | "timeout";
+  skipped?: number;
   items: Node[];
   next?: number;
 }

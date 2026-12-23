@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -22,7 +24,37 @@ type TransferOptions struct {
 	Progress      func(sent, confirmed int64)
 }
 
+// TransferError describes a rejected transfer or exhausted retry budget.
+type TransferError struct {
+	Status     int
+	Retryable  bool
+	RetryAfter time.Duration
+}
+
+func (e *TransferError) Error() string { return fmt.Sprintf("upload stopped (HTTP %d)", e.Status) }
+
+func transferFailure(status int, delay time.Duration) *TransferError {
+	retry := status == 0 || status == 409 || status == 423 || status == 408 || status == 429 || status >= 500
+	return &TransferError{status, retry, delay}
+}
+
+func retryAfter(res *http.Response) time.Duration {
+	if res == nil {
+		return 0
+	}
+	h := res.Header.Get("Retry-After")
+	if secs, e := strconv.ParseUint(h, 10, 32); e == nil {
+		return time.Duration(secs) * time.Second
+	}
+	if at, e := http.ParseTime(h); e == nil {
+		return max(0, time.Until(at))
+	}
+	return 0
+}
+
 type progress struct {
+	mu          sync.Mutex
+	closed      bool
 	r           io.Reader
 	start, sent int64
 	fn          func(int64, int64)
@@ -30,6 +62,11 @@ type progress struct {
 }
 
 func (p *progress) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, io.ErrClosedPipe
+	}
 	n, err := p.r.Read(b)
 	p.sent += int64(n)
 	if n > 0 {
@@ -39,6 +76,15 @@ func (p *progress) Read(b []byte) (int, error) {
 		p.fn(p.start+p.sent, p.start)
 	}
 	return n, err
+}
+
+// net/http may finish writing asynchronously after an early response.
+// Fence both the caller-owned source and callbacks before returning.
+func (p *progress) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	return nil
 }
 
 var errTransport = errors.New("transfer request failed")
@@ -53,7 +99,9 @@ func request(ctx context.Context, client *http.Client, link string, data io.Read
 	var body io.Reader
 	if offset >= 0 {
 		method = "PATCH"
-		body = &progress{r: io.NewSectionReader(data, offset, length), start: offset, fn: o.Progress, tick: func() { timer.Reset(o.Timeout) }}
+		stream := &progress{r: io.NewSectionReader(data, offset, length), start: offset, fn: o.Progress, tick: func() { timer.Reset(o.Timeout) }}
+		defer stream.Close()
+		body = stream
 	}
 	req, err := http.NewRequestWithContext(ctx, method, link, body)
 	if err != nil || req.URL.User != nil || req.URL.Host == "" || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
@@ -145,30 +193,57 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 			}
 			continue
 		}
-		if attempts >= len(o.RetryDelays) {
-			return fmt.Errorf("upload retry budget exhausted (HTTP %d)", status)
-		}
-		delay := o.RetryDelays[attempts]
-		attempts++
-		if status == 401 && o.Renew != nil {
-			link, err = o.Renew(ctx)
-			if err != nil {
+		failure := transferFailure(status, retryAfter(res))
+		for status == 401 && o.Renew != nil && attempts < len(o.RetryDelays) {
+			attempts++
+			fresh, e := o.Renew(ctx)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if e == nil {
+				link = fresh
+				failure = nil
+				break
+			}
+			var apiErr *Error
+			var transferErr *TransferError
+			var network net.Error
+			switch {
+			case errors.As(e, &apiErr):
+				failure = transferFailure(apiErr.Status, apiErr.RetryAfter)
+			case errors.As(e, &transferErr):
+				failure = transferErr
+			case errors.As(e, &network), errors.Is(e, io.ErrUnexpectedEOF):
+				failure = transferFailure(0, 0)
+			default:
+				return e
+			}
+			if !failure.Retryable || attempts >= len(o.RetryDelays) {
+				return failure
+			}
+			if err = waitRetry(ctx, max(o.RetryDelays[attempts-1], failure.RetryAfter)); err != nil {
 				return err
 			}
-			delay = 0
-		} else if status != 0 && status != 409 && status != 423 && status != 408 && status != 429 && status < 500 {
-			return fmt.Errorf("upload rejected (HTTP %d)", status)
 		}
-		if res != nil {
-			if secs, e := strconv.ParseUint(res.Header.Get("Retry-After"), 10, 32); e == nil {
-				delay = max(delay, time.Duration(secs)*time.Second)
+		if failure != nil {
+			if !failure.Retryable || attempts >= len(o.RetryDelays) {
+				return failure
+			}
+			delay := max(o.RetryDelays[attempts], failure.RetryAfter)
+			attempts++
+			if err = waitRetry(ctx, delay); err != nil {
+				return err
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
-		}
 		offset = -1
+	}
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
 	}
 }
