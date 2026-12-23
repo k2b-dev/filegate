@@ -30,6 +30,7 @@ func (h *Handler) mac(payload string) []byte {
 	io.WriteString(mac, "filegate/v8/direct\x00"+h.binding+"\x00"+payload)
 	return mac.Sum(nil)
 }
+
 func (h *Handler) expiry(q api.LeaseOptions) (time.Time, error) {
 	if h.opts.PublicURL == "" {
 		return time.Time{}, domain.ErrDisabled
@@ -44,6 +45,7 @@ func (h *Handler) expiry(q api.LeaseOptions) (time.Time, error) {
 	}
 	return h.opts.Now().Add(duration).UTC(), nil
 }
+
 func (h *Handler) issue(g grant, end time.Time) api.DirectURL {
 	g.Until = end.UnixMilli()
 	data, _ := json.Marshal(g)
@@ -51,6 +53,7 @@ func (h *Handler) issue(g grant, end time.Time) api.DirectURL {
 	sig := base64.RawURLEncoding.EncodeToString(h.mac(payload))
 	return api.DirectURL{Method: g.Method, URL: h.opts.PublicURL + "/v1/direct/" + payload + "." + sig, Expires: time.UnixMilli(g.Until).UTC()}
 }
+
 func (h *Handler) verify(raw string, preflight bool) (grant, error) {
 	var g grant
 	payload, sig, _ := strings.Cut(raw, ".")
@@ -67,6 +70,7 @@ func (h *Handler) verify(raw string, preflight bool) (grant, error) {
 	}
 	return g, nil
 }
+
 func (h *Handler) transfers(w http.ResponseWriter, r *http.Request, root *domain.Root) error {
 	if r.URL.Path != "/v1/uploads/direct" && r.URL.Path != "/v1/downloads/direct" && (!h.opts.Tus || root.Config.ReadOnly) {
 		return domain.ErrDisabled
@@ -169,6 +173,7 @@ func (h *Handler) transfers(w http.ResponseWriter, r *http.Request, root *domain
 	}
 	return nil
 }
+
 func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 	if _, ok := r.Header[http.CanonicalHeaderKey(ExecutionHeader)]; ok || r.URL.RawQuery != "" {
 		return domain.ErrInvalid
@@ -188,14 +193,15 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 		if !h.opts.Tus || h.root.Config.ReadOnly {
 			return domain.ErrDisabled
 		}
-		if r.Method == "OPTIONS" || r.Header.Get("Tus-Resumable") != "1.0.0" {
+		versionOK := len(r.Header.Values("Tus-Resumable")) == 1 && r.Header.Get("Tus-Resumable") == "1.0.0"
+		if r.Method == "OPTIONS" || !versionOK {
 			w.Header().Set("Tus-Version", "1.0.0")
 			w.Header().Set("Tus-Extension", "expiration")
 			w.Header().Set("Tus-Max-Size", strconv.FormatInt(h.root.MaxBytes, 10))
 		}
 		if r.Method != "OPTIONS" {
 			w.Header().Set("Tus-Resumable", "1.0.0")
-			if r.Header.Get("Tus-Resumable") != "1.0.0" {
+			if !versionOK {
 				return failure{412, "unsupported_version"}
 			}
 		}
@@ -236,7 +242,7 @@ func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root *domain.Root,
 		w.WriteHeader(200)
 		return nil
 	}
-	if r.Header.Get("Content-Type") != "application/offset+octet-stream" {
+	if len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/offset+octet-stream" {
 		return failure{415, "unsupported_media_type"}
 	}
 	if len(r.Header.Values("Upload-Offset")) != 1 {

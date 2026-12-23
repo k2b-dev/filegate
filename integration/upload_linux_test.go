@@ -4,14 +4,15 @@ package integration_test
 
 import (
 	"errors"
-	"github.com/k2b-dev/filegate/v8/domain"
-	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k2b-dev/filegate/v8/domain"
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 )
 
 func staged(t *testing.T, root *domain.Root, p string) domain.Upload {
@@ -26,6 +27,7 @@ func staged(t *testing.T, root *domain.Root, p string) domain.Upload {
 	}
 	return u
 }
+
 func restart(t *testing.T, x *fixture, now int64) error {
 	t.Helper()
 	x.files.Close()
@@ -41,6 +43,7 @@ func restart(t *testing.T, x *fixture, now int64) error {
 	x.r = &domain.Root{Files: f, Config: x.r.Config, MaxBytes: x.r.MaxBytes}
 	return x.r.Start(domain.UploadLimits{Count: 32, Bytes: 1 << 34, Lifetime: time.Hour}, func() time.Time { return time.Unix(now, 0) })
 }
+
 func TestUploadRestart(t *testing.T) {
 	x := setup(t)
 	u := staged(t, x.r, "a\xff")
@@ -73,6 +76,7 @@ func TestUploadRestart(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
 func TestUploadRecoveryTruncatesOnlyUnconfirmedBytes(t *testing.T) {
 	x := setup(t)
 	u, e := x.r.CreateUpload("out", 6, domain.WriteOptions{})
@@ -116,6 +120,7 @@ func (f publishFiles) SyncFile(file *os.File) error {
 	}
 	return f.Files.SyncFile(file)
 }
+
 func fileIsDirectory(file *os.File) bool { st, e := file.Stat(); return e == nil && st.IsDir() }
 
 func (f publishFiles) Rename(a, b string, replace bool) error {
@@ -127,6 +132,7 @@ func (f publishFiles) Rename(a, b string, replace bool) error {
 	}
 	return nil
 }
+
 func TestUploadCommitIsolation(t *testing.T) {
 	x := setup(t)
 	u := staged(t, x.r, "out")
@@ -158,6 +164,7 @@ func TestUploadCommitIsolation(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
 func TestUploadUnknownOutcomeDoesNotChangePublicRights(t *testing.T) {
 	x := setup(t)
 	u := staged(t, x.r, "out")
@@ -173,6 +180,7 @@ func TestUploadUnknownOutcomeDoesNotChangePublicRights(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestExecutionResumableCommit(t *testing.T) {
 	x := executionFixture(t)
 	r := executionView(t, x)
@@ -197,6 +205,7 @@ func TestExecutionResumableCommit(t *testing.T) {
 	}
 	assertKernelRights(t, x, "file", 0644, int(executionUID), int(executionGID))
 }
+
 func TestExpiredUploadCleanup(t *testing.T) {
 	x := setup(t)
 	u := staged(t, x.r, "gone")

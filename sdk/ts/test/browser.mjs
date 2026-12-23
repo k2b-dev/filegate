@@ -1,4 +1,5 @@
 // Browser receives only scoped links. Backend calls stay in this Node process.
+import { randomBytes } from "node:crypto";
 import { chromium } from "playwright-core";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -54,6 +55,7 @@ try {
           await resume(url, file, {
             source: sourceOf(file),
             chunkSize: 4,
+            renew: interrupt ? undefined : window.renewLink,
             signal: controller.signal,
             progress(sent, confirmed) {
               progress.push([sent, confirmed]);
@@ -72,12 +74,20 @@ try {
   assert.equal((await files.upload(upload.id)).offset, 4);
   await service.stop();
   await service.start();
-  const lease = await files.renew(upload.id);
+  const lease = await files.renew(upload.id, { expiresIn: 1 });
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, Date.parse(lease.expires) - Date.now() + 1)));
+  let renewals = 0;
+  await page.exposeFunction("renewLink", async () => {
+    renewals++;
+    return (await files.renew(upload.id)).url;
+  });
   const after = await run(lease.url, false);
+  assert.equal(renewals, 1);
   assert.deepEqual(after[0], [4, 4]);
   assert.deepEqual(after.at(-1), [10, 10]);
   assert.equal((await files.contentRaw("shared/big")).status, 404);
-  await files.commit(upload.id);
+  const node = await files.commit(upload.id);
+  assert.equal(node.mode, "0644");
   assert.equal(await (await files.read("shared/big")).text(), "1234567890");
   assert(headers.length > 0 && headers.every((h) => !h.authorization && !h.cookie));
   await writeFile(Buffer.concat([Buffer.from(service.base + "/tree/shared/"), Buffer.from([255])]), "raw");
@@ -89,6 +99,13 @@ try {
   await files.move("copy", "moved");
   assert.equal((await files.search(".", "move")).items.length, 1);
   await files.remove("shared", true);
+  await service.stop();
+  await writeFile(service.base + "/token", randomBytes(32).toString("hex"));
+  await service.start();
+  assert.equal(
+    await page.evaluate(async (url) => (await fetch(url, { credentials: "omit" })).status, link.url),
+    401,
+  );
   console.log(
     "Chromium: PUT, HEAD, Range, tus progress, cancel, restart, resume, commit and TS backend passed",
   );

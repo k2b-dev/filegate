@@ -285,6 +285,7 @@ type unavailableACLFiles struct {
 func (f unavailableACLFiles) GetACL(*os.File, domain.ACLScope) (domain.ACL, error) {
 	return domain.ACL{}, f.failure
 }
+
 func (f unavailableACLFiles) SetACL(*os.File, domain.ACLScope, domain.ACL) error { return f.failure }
 func (f unavailableACLFiles) ClearDefaultACL(*os.File) error                     { return f.failure }
 

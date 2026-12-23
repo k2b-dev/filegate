@@ -4,14 +4,15 @@ package integration_test
 
 import (
 	"context"
-	"github.com/k2b-dev/filegate/v8/domain"
-	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/k2b-dev/filegate/v8/domain"
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 )
 
 var ctx = context.Background()
@@ -48,6 +49,7 @@ func setup(t testing.TB) *fixture {
 	}
 	return &fixture{r, data, filepath.Join(work, "filegate-v8"), f}
 }
+
 func put(t *testing.T, r *domain.Root, p, bytes string, o domain.WriteOptions) domain.Node {
 	t.Helper()
 	n, e := r.Put(ctx, p, strings.NewReader(bytes), o)
@@ -56,6 +58,7 @@ func put(t *testing.T, r *domain.Root, p, bytes string, o domain.WriteOptions) d
 	}
 	return n
 }
+
 func read(t *testing.T, r *domain.Root, p string) string {
 	t.Helper()
 	f, e := r.Open(p)

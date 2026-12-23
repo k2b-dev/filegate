@@ -6,17 +6,19 @@ package filesystem
 import (
 	"errors"
 	"fmt"
-	"github.com/k2b-dev/filegate/v8/domain"
-	"golang.org/x/sys/unix"
-	"io"
 	"os"
 	"path"
 	"strings"
 	"syscall"
+	"time"
+
+	"github.com/k2b-dev/filegate/v8/domain"
+	"golang.org/x/sys/unix"
 )
 
 type Files struct {
 	workers        chan struct{}
+	workerTimeout  time.Duration
 	root           *os.File
 	private        *os.File
 	privateDev     uint64
@@ -30,14 +32,16 @@ func Open(p string) (*Files, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &Files{workers: make(chan struct{}, 32), root: os.NewFile(uintptr(fd), p)}, nil
+	return &Files{workerTimeout: 30 * time.Second, workers: make(chan struct{}, 32), root: os.NewFile(uintptr(fd), p)}, nil
 }
+
 func (f *Files) Close() error {
 	if f.private != nil {
 		f.private.Close()
 	}
 	return f.root.Close()
 }
+
 func (f *Files) parent(p string) (*os.File, string, error) {
 	if p == "" || strings.HasPrefix(p, "/") {
 		return nil, "", os.ErrInvalid
@@ -92,6 +96,7 @@ func (f *Files) parent(p string) (*os.File, string, error) {
 	}
 	return os.NewFile(uintptr(fd), path.Dir(p)), last, nil
 }
+
 func (f *Files) Open(p string, flag int, mode os.FileMode) (*os.File, error) {
 	dir, name, e := f.parent(p)
 	if e != nil {
@@ -133,6 +138,7 @@ func (f *Files) Open(p string, flag int, mode os.FileMode) (*os.File, error) {
 	}
 	return o, nil
 }
+
 func (f *Files) Stat(p string) (os.FileInfo, error) {
 	o, e := f.Open(p, unix.O_PATH, 0)
 	if e != nil {
@@ -141,6 +147,7 @@ func (f *Files) Stat(p string) (os.FileInfo, error) {
 	defer o.Close()
 	return o.Stat()
 }
+
 func (f *Files) Mkdir(p string, mode os.FileMode) error {
 	d, n, e := f.parent(p)
 	if e != nil {
@@ -149,6 +156,7 @@ func (f *Files) Mkdir(p string, mode os.FileMode) error {
 	defer d.Close()
 	return unix.Mkdirat(int(d.Fd()), n, domain.UnixMode(mode))
 }
+
 func (f *Files) Rename(a, b string, replace bool) error {
 	ad, an, e := f.parent(a)
 	if e != nil {
@@ -175,12 +183,9 @@ func (f *Files) Rename(a, b string, replace bool) error {
 	}
 	return nil
 }
-func (f *Files) Remove(p string, recursive bool) error {
-	privateCleanup := f.private != nil && strings.HasPrefix(p, ".filegate/filegate-v8/")
-	return f.remove(p, recursive, privateCleanup)
-}
 
-func (f *Files) remove(p string, recursive, privateCleanup bool) error {
+// Remove unlinks one entry only. The domain owns recursive work budgets.
+func (f *Files) Remove(p string) error {
 	d, n, e := f.parent(p)
 	if e != nil {
 		return e
@@ -191,55 +196,6 @@ func (f *Files) remove(p string, recursive, privateCleanup bool) error {
 		return e
 	}
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		if recursive {
-			// These directories have already been detached from the public tree.
-			// Restore service traversal only inside private staging, never on a
-			// live directory or as an execution-identity authorization fallback.
-			if privateCleanup && st.Mode&0700 != 0700 {
-				// Pin the directory before chmod. /proc/self/fd follows this
-				// held descriptor rather than a mutable user path, and works on
-				// supported older Linux kernels without fchmodat2 (Linux 6.5).
-				pinned, err := unix.Openat(int(d.Fd()), n, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-				if err != nil {
-					return err
-				}
-				var actual unix.Stat_t
-				err = unix.Fstat(pinned, &actual)
-				if err == nil && (actual.Dev != st.Dev || actual.Ino != st.Ino) {
-					err = domain.ErrConflict
-				}
-				if err == nil {
-					err = unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", pinned), st.Mode&07777|0700)
-				}
-				unix.Close(pinned)
-				if err != nil {
-					return err
-				}
-			}
-			fd, e := unix.Openat(int(d.Fd()), n, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-			if e != nil {
-				return e
-			}
-			child := &Files{root: os.NewFile(uintptr(fd), p), searchOnly: f.searchOnly, protectPrivate: f.protectPrivate, privateDev: f.privateDev, privateIno: f.privateIno}
-			for {
-				names, readErr := child.root.Readdirnames(256)
-				for _, name := range names {
-					if e = child.remove(name, true, privateCleanup); e != nil {
-						break
-					}
-				}
-				if e == nil && readErr != nil && !errors.Is(readErr, io.EOF) {
-					e = readErr
-				}
-				if e != nil || errors.Is(readErr, io.EOF) || len(names) == 0 {
-					break
-				}
-			}
-			child.Close()
-			if e != nil {
-				return e
-			}
-		}
 		e = unix.Unlinkat(int(d.Fd()), n, unix.AT_REMOVEDIR)
 	} else {
 		e = unix.Unlinkat(int(d.Fd()), n, 0)
@@ -252,6 +208,7 @@ func (f *Files) remove(p string, recursive, privateCleanup bool) error {
 	}
 	return d.Sync()
 }
+
 func (f *Files) SyncFile(file *os.File) error { return file.Sync() }
 
 func (f *Files) Sync(p string) error {
@@ -262,6 +219,7 @@ func (f *Files) Sync(p string) error {
 	defer o.Close()
 	return o.Sync()
 }
+
 func (f *Files) Identity(st os.FileInfo) (uint64, uint64, uint32, uint32, uint64) {
 	s := st.Sys().(*syscall.Stat_t)
 	return uint64(s.Dev), s.Ino, s.Uid, s.Gid, uint64(s.Nlink)
@@ -334,7 +292,10 @@ func (f *Files) stageDirectory(dir string, attach bool) error {
 	return nil
 }
 
-func (f *Files) SetWorkerLimit(n int) { f.workers = make(chan struct{}, n) }
+func (f *Files) ConfigureWorkers(n int, timeout time.Duration) {
+	f.workers = make(chan struct{}, n)
+	f.workerTimeout = timeout
+}
 
 // ReopenUpload restores service access if a crash happened between final
 // chmod and rename. Only touch a private, singly linked, pinned data file.

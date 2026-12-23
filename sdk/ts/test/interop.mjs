@@ -56,7 +56,8 @@ try {
   await backend("/" + id + "/commit", {}, 409);
   assert.equal(await readFile(target, "utf8"), "other");
   await unlink(target);
-  await backend("/" + id + "/commit", {});
+  const node = await backend("/" + id + "/commit", {});
+  assert.equal(node.mode, "0644");
   assert.deepEqual(await readFile(target), file);
   console.log("tus-js-client: restart, renewal, offsets, conflict and commit passed");
 } finally {

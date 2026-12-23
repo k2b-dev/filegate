@@ -2,11 +2,10 @@ package httpadapter
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	api "github.com/k2b-dev/filegate/v8/api/v1"
-	"github.com/k2b-dev/filegate/v8/domain"
 	"io"
 	"net/http"
 	"os"
@@ -17,6 +16,9 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	api "github.com/k2b-dev/filegate/v8/api/v1"
+	"github.com/k2b-dev/filegate/v8/domain"
 )
 
 type Limits struct {
@@ -35,7 +37,11 @@ type Limits struct {
 }
 
 func Defaults() Limits {
-	return Limits{JSONBytes: 65536, Uploads: 16, Downloads: 64, Scans: 4, MaxPage: 1000, Page: 100, SearchHits: 1000, ScanTime: 30 * time.Second, TransferIdle: 5 * time.Minute, RetryAfter: 2, Lease: time.Minute, MaxLease: 5 * time.Minute}
+	return Limits{
+		JSONBytes: 65536, Uploads: 16, Downloads: 64, Scans: 4,
+		MaxPage: 1000, Page: 100, SearchHits: 1000, ScanTime: 30 * time.Second,
+		TransferIdle: 5 * time.Minute, RetryAfter: 2, Lease: time.Minute, MaxLease: 5 * time.Minute,
+	}
 }
 
 type Options struct {
@@ -45,6 +51,7 @@ type Options struct {
 	Tus                       bool
 	Now                       func() time.Time
 }
+
 type Handler struct {
 	root                      *domain.Root
 	opts                      Options
@@ -69,6 +76,7 @@ func New(root *domain.Root, o Options) (*Handler, error) {
 	return &Handler{root: root, opts: o, binding: binding, uploads: make(chan struct{}, l.Uploads), downloads: make(chan struct{}, l.Downloads), scans: make(chan struct{}, l.Scans),
 		status: api.System{Version: o.Version, ReadOnly: root.Config.ReadOnly, Execution: root.Config.Execution, Direct: o.PublicURL != "", Tus: o.Tus}}, nil
 }
+
 func (h *Handler) Maintain() error {
 	err := h.root.Cleanup()
 	h.statusMu.Lock()
@@ -79,6 +87,7 @@ func (h *Handler) Maintain() error {
 	}
 	return err
 }
+
 func send(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -132,6 +141,7 @@ func classify(err error) failure {
 	}
 	return failure{500, "internal_error"}
 }
+
 func (h *Handler) decode(w http.ResponseWriter, r *http.Request, target any) error {
 	reader, done := h.body(w, r)
 	defer done()
@@ -146,6 +156,7 @@ func (h *Handler) decode(w http.ResponseWriter, r *http.Request, target any) err
 	}
 	return nil
 }
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	head := w.Header()
 	head.Set("Cache-Control", "no-store")
@@ -187,6 +198,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, f.code, body)
 	}
 }
+
 func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 	if r.URL.RawQuery != "" && (r.URL.Path == "/v1/system" || strings.HasPrefix(r.URL.Path, "/v1/uploads") || r.URL.Path == "/v1/downloads/direct") {
 		return domain.ErrInvalid
@@ -205,7 +217,13 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 		send(w, 200, s)
 		return nil
 	}
-	root, close, err := h.root.WithExecution(r.Context(), actor)
+	ctx := r.Context()
+	// Once admitted, publication can finish even if the caller loses its
+	// connection. This also keeps an identity worker alive through rename.
+	if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/uploads/") && strings.HasSuffix(r.URL.Path, "/commit") {
+		ctx = context.WithoutCancel(ctx)
+	}
+	root, close, err := h.root.WithExecution(ctx, actor)
 	if err != nil {
 		return err
 	}
@@ -215,6 +233,7 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 	}
 	return h.files(w, r, root)
 }
+
 func take(slots chan struct{}, name string) error {
 	select {
 	case slots <- struct{}{}:

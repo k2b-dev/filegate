@@ -50,6 +50,7 @@ server:
   header_bytes: 65536
 execution: false
 workers: 32
+worker_timeout: 30s
 limits:
   file_bytes: 10737418240
   copy_bytes: 53687091200
@@ -86,7 +87,8 @@ tus:
   copied file. `copy_bytes` limits total bytes across a copy.
 - `uploads`, `downloads` and `scans` limit concurrent transfers and listings.
   `retry_after` is the retry delay in seconds when capacity runs out.
-  `workers` caps simultaneous Unix execution workers. Enabling `execution`
+  `workers` caps simultaneous Unix execution workers. Each worker request has a
+  `worker_timeout` deadline. Enabling `execution`
   requires a privileged service. See [Permissions](/docs/en/permissions).
 - `entries` and `depth` bound visits and recursion. `scan_time` bounds browsing
   and search. `search_hits` limits matches before pagination. Keep `page` at

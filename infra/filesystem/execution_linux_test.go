@@ -39,6 +39,7 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(m.Run())
 }
+
 func executionFixture(t testing.TB) (*Files, *executionFiles) {
 	t.Helper()
 	if os.Geteuid() != 0 {
@@ -72,6 +73,7 @@ func executionFixture(t testing.TB) (*Files, *executionFiles) {
 	t.Cleanup(closeScope)
 	return f, scope.(*executionFiles)
 }
+
 func TestExecutionLeafTraversalAndGroups(t *testing.T) {
 	f, e := executionFixture(t)
 	dir := f.root.Name()
@@ -106,6 +108,7 @@ func TestExecutionLeafTraversalAndGroups(t *testing.T) {
 		t.Fatalf("unexpected owner %d:%d", uid, gid)
 	}
 }
+
 func TestExecutionPublicationAndMetadata(t *testing.T) {
 	f, e := executionFixture(t)
 	must := func(err error) {
@@ -133,11 +136,10 @@ func TestExecutionPublicationAndMetadata(t *testing.T) {
 	}
 	must(e.Chmod(leaf, 0640))
 	leaf.Close()
-	must(e.Rename("target/file", ".filegate/filegate-v8/deleted", false))
+	must(e.Remove("target/file"))
 	if _, err = f.Stat("target/file"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("quarantine original: %v", err)
+		t.Fatalf("remove original: %v", err)
 	}
-	must(f.Remove(".filegate/filegate-v8/deleted", false))
 	// Destination permission is checked at the actual rename syscall.
 	stage, err = f.Open(".filegate/filegate-v8/denied", os.O_CREATE|os.O_WRONLY, 0600)
 	must(err)
@@ -149,6 +151,7 @@ func TestExecutionPublicationAndMetadata(t *testing.T) {
 		t.Fatalf("failed publication lost stage: %v", err)
 	}
 }
+
 func TestExecutionACLAndPrivateAlias(t *testing.T) {
 	f, e := executionFixture(t)
 	must := func(err error) {
@@ -232,6 +235,7 @@ func TestExecutionAllThreadCredentialsAndCancellation(t *testing.T) {
 		t.Fatal("closed worker accepted operation")
 	}
 }
+
 func TestExecutionBoundedCapacity(t *testing.T) {
 	f, _ := executionFixture(t)
 	var closeScopes []func()
@@ -287,6 +291,7 @@ func TestExecutionDescriptorLifetimeAndPoisonedConnection(t *testing.T) {
 		t.Fatal("failed exchange returned before reaping worker")
 	}
 }
+
 func TestExecutionPacketRejectsExtraDescriptors(t *testing.T) {
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {

@@ -67,13 +67,13 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 	if aclUnsupported && o.ACL != nil && (o.ACL.Access != nil || o.ACL.Default != nil) {
 		return Node{}, ErrACLUnsupported
 	}
-	temp := ".filegate/filegate-v8/" + newID()
+	temp := stage + "tmp-" + newID()
 	if e = r.Files.Mkdir(temp, 0700); e != nil {
 		return Node{}, e
 	}
 	// The private ancestor protects the directory even after its final ownership
 	// and mode are installed. Cleanup is deliberately nonrecursive.
-	defer r.Files.Remove(temp, false)
+	defer r.Files.Remove(temp)
 	f, e := r.Files.Open(temp, os.O_RDONLY, 0)
 	if e != nil {
 		return Node{}, e

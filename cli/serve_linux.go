@@ -6,9 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	httpadapter "github.com/k2b-dev/filegate/v8/adapter/http"
-	"github.com/k2b-dev/filegate/v8/domain"
-	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 	"log"
 	"net"
 	"net/http"
@@ -16,6 +13,10 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	httpadapter "github.com/k2b-dev/filegate/v8/adapter/http"
+	"github.com/k2b-dev/filegate/v8/domain"
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 )
 
 func checkLayout(c Config) error {
@@ -32,6 +33,7 @@ func checkLayout(c Config) error {
 	}
 	return files.CheckStage(c.Staging)
 }
+
 func serve(parent context.Context, c Config) error {
 	token, e := c.token()
 	if e != nil {
@@ -42,13 +44,19 @@ func serve(parent context.Context, c Config) error {
 		return e
 	}
 	defer files.Close()
-	files.SetWorkerLimit(c.Workers)
+	files.ConfigureWorkers(c.Workers, c.WorkerTimeout)
 	if !c.ReadOnly {
 		if e = files.AttachStage(c.Staging); e != nil {
 			return e
 		}
 	}
-	root := &domain.Root{Files: files, MaxBytes: c.Limits.FileBytes, Config: domain.RootConfig{Path: c.Root, ReadOnly: c.ReadOnly, Execution: c.Execution, MaxDepth: c.Limits.Depth, MaxEntries: c.Limits.Entries, MaxCopyBytes: c.Limits.CopyBytes}}
+	root := &domain.Root{
+		Files: files, MaxBytes: c.Limits.FileBytes,
+		Config: domain.RootConfig{
+			Path: c.Root, ReadOnly: c.ReadOnly, Execution: c.Execution,
+			MaxDepth: c.Limits.Depth, MaxEntries: c.Limits.Entries, MaxCopyBytes: c.Limits.CopyBytes,
+		},
+	}
 	var limits domain.UploadLimits
 	if c.Tus.Enabled {
 		limits = c.Tus.UploadLimits

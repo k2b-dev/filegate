@@ -5,12 +5,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"github.com/google/uuid"
 	"io"
 	"os"
 	"path"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 )
 
 // Private names are virtual. The adapter resolves them against a separate
@@ -30,6 +31,7 @@ func CleanPath(p string) (string, error) {
 	}
 	return path.Clean(p), nil
 }
+
 func validWrite(p string) (string, error) {
 	p, e := CleanPath(p)
 	if e != nil || p == "." {
@@ -37,12 +39,14 @@ func validWrite(p string) (string, error) {
 	}
 	return p, nil
 }
+
 func (r *Root) mutable(p string) (string, error) {
 	if r.Config.ReadOnly {
 		return "", ErrDisabled
 	}
 	return validWrite(p)
 }
+
 func (r *Root) describe(p string, st os.FileInfo) Node {
 	_, _, uid, gid, _ := r.Files.Identity(st)
 	n := Node{Path: p, UID: uid, GID: gid, Directory: st.IsDir(), Size: st.Size(), Modified: st.ModTime().UTC(), Mode: fmt.Sprintf("%04o", UnixMode(st.Mode()))}
@@ -63,6 +67,7 @@ func (r *Root) describe(p string, st os.FileInfo) Node {
 	}
 	return n
 }
+
 func (r *Root) describeFile(p string, f *os.File) (Node, error) {
 	st, err := f.Stat()
 	if err != nil {
@@ -70,6 +75,7 @@ func (r *Root) describeFile(p string, f *os.File) (Node, error) {
 	}
 	return r.describe(p, st), nil
 }
+
 func (r *Root) Stat(p string) (Node, error) {
 	p, err := CleanPath(p)
 	if err != nil {
@@ -81,6 +87,7 @@ func (r *Root) Stat(p string) (Node, error) {
 	}
 	return r.describe(p, st), nil
 }
+
 func (r *Root) Open(p string) (*os.File, error) {
 	p, err := CleanPath(p)
 	if err != nil {
@@ -109,6 +116,7 @@ func ValidateOptions(o WriteOptions) error {
 	}
 	return validateOwnership(o.Ownership)
 }
+
 func (r *Root) WriteTarget(p string, o WriteOptions) (string, error) {
 	p, err := r.mutable(p)
 	if err != nil {
@@ -140,12 +148,12 @@ func (r *Root) Put(ctx context.Context, p string, body io.Reader, o WriteOptions
 	if err != nil {
 		return Node{}, err
 	}
-	tmp := stage + newID()
+	tmp := stage + "tmp-" + newID()
 	f, err := r.Files.Open(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return Node{}, err
 	}
-	defer r.Files.Remove(tmp, false)
+	defer r.Files.Remove(tmp)
 	defer f.Close()
 	if _, err = copyStream(f, contextReader{ctx, body}, r.MaxBytes); err != nil {
 		return Node{}, err

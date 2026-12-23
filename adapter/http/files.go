@@ -1,11 +1,12 @@
 package httpadapter
 
 import (
-	api "github.com/k2b-dev/filegate/v8/api/v1"
-	"github.com/k2b-dev/filegate/v8/domain"
 	"net/http"
 	"net/url"
 	"slices"
+
+	api "github.com/k2b-dev/filegate/v8/api/v1"
+	"github.com/k2b-dev/filegate/v8/domain"
 )
 
 func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Root) error {
@@ -63,6 +64,9 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 			return e
 		}
 		if r.URL.Path == "/v1/move" {
+			if body.Recursive {
+				return domain.ErrInvalid
+			}
 			v, err = root.Move(src, dest)
 		} else {
 			v, err = root.Copy(r.Context(), src, dest, body.Recursive)

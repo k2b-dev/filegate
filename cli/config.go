@@ -3,9 +3,6 @@ package cli
 
 import (
 	"fmt"
-	httpadapter "github.com/k2b-dev/filegate/v8/adapter/http"
-	"github.com/k2b-dev/filegate/v8/domain"
-	"gopkg.in/yaml.v3"
 	"io"
 	"net"
 	"net/url"
@@ -14,6 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	httpadapter "github.com/k2b-dev/filegate/v8/adapter/http"
+	"github.com/k2b-dev/filegate/v8/domain"
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
@@ -26,12 +27,13 @@ type Config struct {
 		Shutdown       time.Duration `yaml:"shutdown_timeout"`
 		HeaderBytes    int           `yaml:"header_bytes"`
 	} `yaml:"server"`
-	Root      string `yaml:"root"`
-	Staging   string `yaml:"staging_dir"`
-	ReadOnly  bool   `yaml:"read_only"`
-	Execution bool   `yaml:"execution"`
-	Workers   int    `yaml:"workers"`
-	Auth      struct {
+	Root          string        `yaml:"root"`
+	Staging       string        `yaml:"staging_dir"`
+	ReadOnly      bool          `yaml:"read_only"`
+	Execution     bool          `yaml:"execution"`
+	WorkerTimeout time.Duration `yaml:"worker_timeout"`
+	Workers       int           `yaml:"workers"`
+	Auth          struct {
 		TokenFile string `yaml:"token_file"`
 	} `yaml:"auth"`
 	Limits struct {
@@ -49,7 +51,7 @@ type Config struct {
 }
 
 func defaults() Config {
-	c := Config{ReadOnly: true, Workers: 32}
+	c := Config{ReadOnly: true, Workers: 32, WorkerTimeout: 30 * time.Second}
 	c.Server.Listen = "127.0.0.1:8080"
 	c.Server.HeaderTimeout = 10 * time.Second
 	c.Server.IdleTimeout = 90 * time.Second
@@ -82,10 +84,12 @@ func LoadConfig(file string) (Config, error) {
 	}
 	return c, c.validate()
 }
+
 func origin(s string) bool {
 	u, e := url.Parse(s)
 	return e == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && s == u.Scheme+"://"+u.Host
 }
+
 func (c *Config) validate() error {
 	_, port, e := net.SplitHostPort(c.Server.Listen)
 	if e != nil {
@@ -136,6 +140,9 @@ func (c *Config) validate() error {
 	if e != nil {
 		return e
 	}
+	if st, e := os.Stat(token); e != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("token must be a regular file")
+	}
 	if overlap(c.Root, token) || (!c.ReadOnly && overlap(c.Staging, token)) {
 		return fmt.Errorf("token must be outside data and staging directories")
 	}
@@ -148,7 +155,7 @@ func (c *Config) validate() error {
 			return fmt.Errorf("invalid capacity")
 		}
 	}
-	for _, v := range []time.Duration{c.Server.HeaderTimeout, c.Server.IdleTimeout, c.Server.Shutdown, l.TransferIdle, l.ScanTime, c.Tus.Cleanup, c.Tus.Lifetime} {
+	for _, v := range []time.Duration{c.WorkerTimeout, c.Server.HeaderTimeout, c.Server.IdleTimeout, c.Server.Shutdown, l.TransferIdle, l.ScanTime, c.Tus.Cleanup, c.Tus.Lifetime} {
 		if v <= 0 {
 			return fmt.Errorf("invalid duration")
 		}
@@ -158,9 +165,11 @@ func (c *Config) validate() error {
 	}
 	return checkLayout(*c)
 }
+
 func overlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+string(os.PathSeparator)) || strings.HasPrefix(b, a+string(os.PathSeparator)) || a == "/" || b == "/"
 }
+
 func (c Config) token() (string, error) {
 	f, e := os.Open(c.Auth.TokenFile)
 	if e != nil {

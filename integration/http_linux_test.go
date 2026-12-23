@@ -19,6 +19,7 @@ import (
 	"time"
 
 	adapter "github.com/k2b-dev/filegate/v8/adapter/http"
+	"github.com/k2b-dev/filegate/v8/domain"
 	sdk "github.com/k2b-dev/filegate/v8/sdk/filegate"
 )
 
@@ -50,6 +51,7 @@ func serve(t *testing.T, x *fixture, tus bool) *server {
 	}
 	return s
 }
+
 func send(t *testing.T, method, link, body string, status int, headers ...string) http.Header {
 	t.Helper()
 	req, err := http.NewRequest(method, link, strings.NewReader(body))
@@ -70,6 +72,7 @@ func send(t *testing.T, method, link, body string, status int, headers ...string
 	}
 	return res.Header
 }
+
 func TestTusProtocol(t *testing.T) {
 	x := setup(t)
 	s := serve(t, x, true)
@@ -322,6 +325,61 @@ func TestUploadStallReleasesSlot(t *testing.T) {
 	res.Body.Close()
 	send(t, "PUT", s.URL+"/v1/content?path=other", "ok", 201, auth...)
 	if _, e = x.r.Stat("stall"); !os.IsNotExist(e) {
+		t.Fatal(e)
+	}
+}
+
+func TestHTTP2InterruptedPatch(t *testing.T) {
+	x := setup(t)
+	u, e := x.r.CreateUpload("out", 6, domain.WriteOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := httptest.NewUnstartedServer(nil)
+	s.EnableHTTP2 = true
+	h, e := adapter.New(x.r, adapter.Options{Token: token, PublicURL: "https://" + s.Listener.Addr().String(), Limits: adapter.Defaults(), Tus: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s.Config.Handler = h
+	s.StartTLS()
+	defer s.Close()
+	c, e := sdk.New(s.URL, token, s.Client())
+	if e != nil {
+		t.Fatal(e)
+	}
+	lease, e := c.Renew(ctx, u.ID, sdk.LeaseOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	body, writer := io.Pipe()
+	defer writer.Close()
+	req, e := http.NewRequest("PATCH", lease.URL, body)
+	if e != nil {
+		t.Fatal(e)
+	}
+	req.Header.Set("Content-Type", "application/offset+octet-stream")
+	req.Header.Set("Tus-Resumable", "1.0.0")
+	req.Header.Set("Upload-Offset", "0")
+	fail := make(chan error, 1)
+	go func() {
+		res, e := s.Client().Do(req)
+		if res != nil {
+			res.Body.Close()
+		}
+		fail <- e
+	}()
+	if _, e = writer.Write([]byte("bad")); e != nil {
+		t.Fatal(e)
+	}
+	writer.CloseWithError(io.ErrUnexpectedEOF)
+	if e = <-fail; e == nil {
+		t.Fatal("interruption accepted")
+	}
+	if e = sdk.Resume(ctx, lease.URL, strings.NewReader("abcdef"), 6, sdk.TransferOptions{HTTP: s.Client(), ChunkSize: 3, RetryDelays: []time.Duration{0, 0}}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = c.Commit(ctx, u.ID); e != nil || read(t, x.r, "out") != "abcdef" {
 		t.Fatal(e)
 	}
 }

@@ -3,11 +3,12 @@
 package cli
 
 import (
-	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 )
 
 func TestConfigExamples(t *testing.T) {
@@ -70,7 +71,17 @@ func TestConfigExamples(t *testing.T) {
 			t.Error(extra, e)
 		}
 	}
-	for _, text := range []string{minimal + "tus: {enabled: true}", minimal + "staging_dir: " + private, minimal + "---\n{}", minimal + "server: {listen: 'localhost:999999'}", minimal + "server: {public_url: 'https://example.org/path'}", minimal + "limits: {page: 5000}", minimal + "limits: {lease: 10m}", minimal + "limits: {file_bytes: 9223372036854775808}", strings.ReplaceAll(full, private, data)} {
+	for _, text := range []string{
+		minimal + "tus: {enabled: true}",
+		minimal + "staging_dir: " + private,
+		minimal + "---\n{}",
+		minimal + "server: {listen: 'localhost:999999'}",
+		minimal + "server: {public_url: 'https://example.org/path'}",
+		minimal + "limits: {page: 5000}",
+		minimal + "limits: {lease: 10m}",
+		minimal + "limits: {file_bytes: 9223372036854775808}",
+		strings.ReplaceAll(full, private, data),
+	} {
 		if _, e = load(text); e == nil {
 			t.Error("accepted invalid configuration", text)
 		}

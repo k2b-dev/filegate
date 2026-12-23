@@ -13,6 +13,7 @@ server:
   header_bytes: 65536
 execution: false
 workers: 32
+worker_timeout: 30s
 limits:
   file_bytes: 10737418240
   copy_bytes: 53687091200
@@ -36,4 +37,3 @@ tus:
   max_uploads: 100
   max_bytes: 107374182400
   lifetime: 24h
-

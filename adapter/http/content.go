@@ -1,13 +1,14 @@
 package httpadapter
 
 import (
-	"github.com/k2b-dev/filegate/v8/domain"
 	"io"
 	"mime"
 	"net/http"
 	"path"
 	"strings"
 	"time"
+
+	"github.com/k2b-dev/filegate/v8/domain"
 )
 
 type progressReader struct {
@@ -20,6 +21,7 @@ func (b progressReader) Read(p []byte) (int, error) {
 	_ = b.controller.SetReadDeadline(time.Now().Add(b.idle))
 	return b.Reader.Read(p)
 }
+
 func (h *Handler) body(w http.ResponseWriter, r *http.Request) (io.Reader, func()) {
 	c := http.NewResponseController(w)
 	return progressReader{r.Body, c, h.opts.Limits.TransferIdle}, func() { _ = c.SetReadDeadline(time.Time{}) }
@@ -35,6 +37,7 @@ func (w progressWriter) Write(p []byte) (int, error) {
 	_ = w.controller.SetWriteDeadline(time.Now().Add(w.idle))
 	return w.ResponseWriter.Write(p)
 }
+
 func (h *Handler) content(w http.ResponseWriter, r *http.Request, root *domain.Root, p string) error {
 	if err := take(h.downloads, "download"); err != nil {
 		return err
@@ -71,6 +74,7 @@ func (b *exactReader) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
 func (h *Handler) put(w http.ResponseWriter, r *http.Request, root *domain.Root, p string, size int64, o domain.WriteOptions) error {
 	if err := take(h.uploads, "upload"); err != nil {
 		return err

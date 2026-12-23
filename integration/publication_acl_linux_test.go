@@ -24,12 +24,12 @@ func TestPublicationExplicitAccessACL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, session := range []bool{false, true} {
-		t.Run(map[bool]string{false: "direct", true: "session"}[session], func(t *testing.T) {
+	for _, resumable := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct", true: "resumable"}[resumable], func(t *testing.T) {
 			x := setup(t)
 			opts := domain.WriteOptions{AccessACL: &acl}
 			var n domain.Node
-			if session {
+			if resumable {
 				s, e := x.r.CreateUpload("file", 3, opts)
 				if e != nil {
 					t.Fatal(e)

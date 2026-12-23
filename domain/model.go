@@ -24,11 +24,13 @@ type Ownership struct {
 	Mode    string `json:"mode,omitempty"`
 	DirMode string `json:"dirMode,omitempty"`
 }
+
 type WriteOptions struct {
 	AccessACL *ACL       `json:"accessACL,omitempty"`
 	Overwrite bool       `json:"overwrite,omitempty"`
 	Ownership *Ownership `json:"ownership,omitempty"`
 }
+
 type Node struct {
 	Type      string    `json:"type"`
 	PathBytes string    `json:"pathBytes,omitempty"`
@@ -47,6 +49,7 @@ type RootConfig struct {
 	MaxEntries, MaxDepth int
 	MaxCopyBytes         int64
 }
+
 type Root struct {
 	Config    RootConfig
 	Files     Files
@@ -63,7 +66,7 @@ type Files interface {
 	Stat(string) (os.FileInfo, error)
 	Mkdir(string, os.FileMode) error
 	Rename(string, string, bool) error
-	Remove(string, bool) error
+	Remove(string) error
 	Sync(string) error
 	SyncFile(*os.File) error
 	GetACL(*os.File, ACLScope) (ACL, error)

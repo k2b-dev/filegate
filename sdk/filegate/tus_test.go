@@ -20,6 +20,7 @@ func (r tail) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return copy(p, "end"), io.EOF
 }
+
 func TestResumeLargeOffsetAfterLostResponse(t *testing.T) {
 	start := int64(1<<32) + 123
 	var calls atomic.Int32
@@ -52,6 +53,7 @@ func TestResumeLargeOffsetAfterLostResponse(t *testing.T) {
 		t.Fatal(calls.Load())
 	}
 }
+
 func TestTransferErrorsOmitSignedURL(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(403) }))
 	defer s.Close()

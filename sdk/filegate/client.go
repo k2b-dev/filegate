@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	api "github.com/k2b-dev/filegate/v8/api/v1"
-	"github.com/k2b-dev/filegate/v8/domain"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+
+	api "github.com/k2b-dev/filegate/v8/api/v1"
+	"github.com/k2b-dev/filegate/v8/domain"
 )
 
 type Node = api.Node
@@ -49,6 +50,7 @@ type Client struct {
 	origin, token, execution string
 	http                     *http.Client
 }
+
 type Error struct {
 	Status        int
 	Code, Message string
@@ -74,6 +76,7 @@ func New(origin, token string, client *http.Client) (*Client, error) {
 	}
 	return &Client{origin: origin, token: token, http: transport(client)}, nil
 }
+
 func (c *Client) WithExecution(actor ExecutionIdentity) (*Client, error) {
 	n, err := domain.NormalizeExecution(&actor)
 	if err != nil {
@@ -87,6 +90,7 @@ func (c *Client) WithExecution(actor ExecutionIdentity) (*Client, error) {
 	scoped.execution = string(value)
 	return &scoped, nil
 }
+
 func query(p string) url.Values {
 	path := api.Name(p)
 	if path.PathBytes != "" {
@@ -115,6 +119,7 @@ func (c *Client) Raw(ctx context.Context, method, endpoint string, q url.Values,
 	}
 	return c.http.Do(req)
 }
+
 func check(res *http.Response) error {
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		return nil
@@ -123,6 +128,7 @@ func check(res *http.Response) error {
 	_ = json.NewDecoder(res.Body).Decode(&e)
 	return &Error{res.StatusCode, e.Error, e.Message, e.Completed}
 }
+
 func response[T any](res *http.Response, err error) (T, error) {
 	var v T
 	if err != nil {
@@ -134,6 +140,7 @@ func response[T any](res *http.Response, err error) (T, error) {
 	}
 	return v, err
 }
+
 func call[T any](ctx context.Context, c *Client, method, route string, q url.Values, body any) (T, error) {
 	var r io.Reader
 	var headers http.Header
@@ -148,15 +155,19 @@ func call[T any](ctx context.Context, c *Client, method, route string, q url.Val
 	}
 	return response[T](c.Raw(ctx, method, route, q, r, headers))
 }
+
 func (c *Client) System(ctx context.Context) (System, error) {
 	return call[System](ctx, c, "GET", "system", nil, nil)
 }
+
 func (c *Client) Capacity(ctx context.Context) (Capacity, error) {
 	return call[Capacity](ctx, c, "GET", "capacity", nil, nil)
 }
+
 func (c *Client) Stat(ctx context.Context, p string) (Node, error) {
 	return call[Node](ctx, c, "GET", "stat", query(p), nil)
 }
+
 func listing(p string, o ListingOptions) url.Values {
 	q := query(p)
 	if o.Sort != "" {
@@ -176,14 +187,17 @@ func listing(p string, o ListingOptions) url.Values {
 	}
 	return q
 }
+
 func (c *Client) List(ctx context.Context, p string, o ListingOptions) (Page, error) {
 	return call[Page](ctx, c, "GET", "entries", listing(p, o), nil)
 }
+
 func (c *Client) Search(ctx context.Context, p, term string, o ListingOptions) (Page, error) {
 	q := listing(p, o)
 	q.Set("q", term)
 	return call[Page](ctx, c, "GET", "search", q, nil)
 }
+
 func (c *Client) Stream(ctx context.Context, p string, visit func(Node) error) error {
 	q := query(p)
 	q.Set("stream", "true")
@@ -218,9 +232,11 @@ func (c *Client) Stream(ctx context.Context, p string, visit func(Node) error) e
 		}
 	}
 }
+
 func (c *Client) ContentRaw(ctx context.Context, p string, headers http.Header) (*http.Response, error) {
 	return c.Raw(ctx, "GET", "content", query(p), nil, headers)
 }
+
 func (c *Client) Read(ctx context.Context, p string) (io.ReadCloser, error) {
 	res, err := c.ContentRaw(ctx, p, nil)
 	if err != nil {
@@ -232,64 +248,80 @@ func (c *Client) Read(ctx context.Context, p string) (io.ReadCloser, error) {
 	}
 	return res.Body, nil
 }
+
 func (c *Client) Write(ctx context.Context, p string, data io.Reader, overwrite bool) (Node, error) {
 	q := query(p)
 	q.Set("overwrite", strconv.FormatBool(overwrite))
 	return response[Node](c.Raw(ctx, "PUT", "content", q, data, nil))
 }
+
 func (c *Client) Mkdir(ctx context.Context, p string, o DirectoryOptions) (Node, error) {
 	return call[Node](ctx, c, "POST", "directories", nil, api.MkdirRequest{Path: api.Name(p), DirectoryOptions: o})
 }
+
 func (c *Client) Move(ctx context.Context, p, to string) (Node, error) {
 	return call[Node](ctx, c, "POST", "move", nil, api.TransferRequest{Path: api.Name(p), Target: api.Name(to)})
 }
+
 func (c *Client) Copy(ctx context.Context, p, to string, recursive bool) (Node, error) {
 	return call[Node](ctx, c, "POST", "copy", nil, api.TransferRequest{Path: api.Name(p), Target: api.Name(to), Recursive: recursive})
 }
+
 func (c *Client) Remove(ctx context.Context, p string, recursive bool) error {
 	q := query(p)
 	q.Set("recursive", strconv.FormatBool(recursive))
 	_, err := call[struct{}](ctx, c, "DELETE", "entries", q, nil)
 	return err
 }
+
 func (c *Client) SetOwnership(ctx context.Context, p string, o Ownership) (Node, error) {
 	return call[Node](ctx, c, "PATCH", "ownership", query(p), o)
 }
+
 func (c *Client) GetACL(ctx context.Context, p string, scope ACLScope) (ACL, error) {
 	q := query(p)
 	q.Set("scope", string(scope))
 	return call[ACL](ctx, c, "GET", "acl", q, nil)
 }
+
 func (c *Client) SetACL(ctx context.Context, p string, scope ACLScope, a ACL) (ACL, error) {
 	q := query(p)
 	q.Set("scope", string(scope))
 	return call[ACL](ctx, c, "PUT", "acl", q, a)
 }
+
 func (c *Client) ClearDefaultACL(ctx context.Context, p string) error {
 	q := query(p)
 	q.Set("scope", "default")
 	_, err := call[struct{}](ctx, c, "DELETE", "acl", q, nil)
 	return err
 }
+
 func (c *Client) DirectDownload(ctx context.Context, p string, o LeaseOptions) (DirectURL, error) {
 	return call[DirectURL](ctx, c, "POST", "downloads/direct", nil, api.DownloadRequest{Path: api.Name(p), LeaseOptions: o})
 }
+
 func (c *Client) DirectUpload(ctx context.Context, p string, size int64, o WriteOptions, l LeaseOptions) (DirectURL, error) {
 	return call[DirectURL](ctx, c, "POST", "uploads/direct", nil, api.DirectRequest{Path: api.Name(p), Size: &size, WriteOptions: o, LeaseOptions: l})
 }
+
 func (c *Client) CreateUpload(ctx context.Context, p string, size int64, o WriteOptions, l LeaseOptions) (Created, error) {
 	return call[Created](ctx, c, "POST", "uploads", nil, api.DirectRequest{Path: api.Name(p), Size: &size, WriteOptions: o, LeaseOptions: l})
 }
+
 func uploadRoute(id string) string { return "uploads/" + url.PathEscape(id) }
 func (c *Client) Upload(ctx context.Context, id string) (Upload, error) {
 	return call[Upload](ctx, c, "GET", uploadRoute(id), nil, nil)
 }
+
 func (c *Client) Renew(ctx context.Context, id string, l LeaseOptions) (DirectURL, error) {
 	return call[DirectURL](ctx, c, "POST", uploadRoute(id)+"/lease", nil, l)
 }
+
 func (c *Client) Commit(ctx context.Context, id string) (Node, error) {
 	return call[Node](ctx, c, "POST", uploadRoute(id)+"/commit", nil, struct{}{})
 }
+
 func (c *Client) Abort(ctx context.Context, id string) error {
 	_, err := call[struct{}](ctx, c, "DELETE", uploadRoute(id), nil, nil)
 	return err

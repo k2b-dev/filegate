@@ -241,3 +241,90 @@ func BenchmarkLive(b *testing.B) {
 		})
 	}
 }
+
+func TestConcurrentCreatorAndSpecialEntries(t *testing.T) {
+	x := setup(t)
+	x.r.Files = &directoryFiles{Files: x.files, beforeRename: func(_, target string) error {
+		cmd := exec.Command("sh", "-ec", "printf other > tmp && mv tmp out")
+		cmd.Dir = x.data
+		return cmd.Run()
+	}}
+	if _, e := x.r.Put(ctx, "out", strings.NewReader("ours"), domain.WriteOptions{}); !errors.Is(e, domain.ErrPathConflict) {
+		t.Fatal(e)
+	}
+	if read(t, x.r, "out") != "other" {
+		t.Fatal("overwrote concurrent creator")
+	}
+	x.r.Files = x.files
+	if e := syscall.Mkfifo(x.data+"/pipe", 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Symlink(".", x.data+"/alias"); e != nil {
+		t.Fatal(e)
+	}
+	for _, name := range []string{"pipe", "alias/out", "alias"} {
+		if f, e := x.r.Open(name); e == nil {
+			f.Close()
+			t.Fatal("opened", name)
+		}
+	}
+	if n, e := x.r.Stat("pipe"); e != nil || n.Type != "special" {
+		t.Fatal(n, e)
+	}
+	if _, e := x.r.Mkdir("personal", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "0700"}}); e != nil {
+		t.Fatal(e)
+	}
+	assertKernelRights(t, x, "personal", 0700, os.Geteuid(), os.Getegid())
+}
+
+func TestRestartLeavesForeignFilesAndDisabledUploads(t *testing.T) {
+	x := setup(t)
+	u := staged(t, x.r, "new")
+	other := filepath.Join(x.stage, "421ad28e-baba-4292-a323-e793a5aae099")
+	if e := os.WriteFile(other, []byte("foreign"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	fresh := &domain.Root{Files: x.files, Config: x.r.Config, MaxBytes: x.r.MaxBytes}
+	if e := fresh.Start(domain.UploadLimits{}, nil); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := fresh.Upload(u.ID); !errors.Is(e, domain.ErrDisabled) {
+		t.Fatal(e)
+	}
+	put(t, fresh, "direct", "plain", domain.WriteOptions{})
+	if e := restart(t, x, 1700000001); e != nil {
+		t.Fatal(e)
+	}
+	if b, e := os.ReadFile(other); e != nil || string(b) != "foreign" {
+		t.Fatal(e)
+	}
+	if _, e := x.r.CommitUpload(u.ID); e != nil {
+		t.Fatal(e)
+	}
+}
+
+func TestExecutionRawNameAndCommitRace(t *testing.T) {
+	x := executionFixture(t)
+	r := executionView(t, x)
+	other := executionView(t, x)
+	u := staged(t, r, "name\xff")
+	start := make(chan struct{})
+	result := make(chan error, 2)
+	for _, view := range []*domain.Root{r, other} {
+		go func() { <-start; _, e := view.CommitUpload(u.ID); result <- e }()
+	}
+	close(start)
+	successes := 0
+	for range 2 {
+		e := <-result
+		if e == nil {
+			successes++
+		} else if !errors.Is(e, domain.ErrBusy) && !errors.Is(e, os.ErrNotExist) {
+			t.Fatal(e)
+		}
+	}
+	if successes != 1 || read(t, r, "name\xff") != "abc" {
+		t.Fatal(successes)
+	}
+	assertKernelRights(t, x, "name\xff", 0644, int(executionUID), int(executionGID))
+}

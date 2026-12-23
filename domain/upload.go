@@ -26,6 +26,7 @@ type Upload struct {
 	Offset  int64     `json:"offset"`
 	Expires time.Time `json:"expires"`
 }
+
 type record struct {
 	Upload
 	Tree                   string
@@ -34,11 +35,13 @@ type record struct {
 	Identity               *ExecutionIdentity
 	Options                WriteOptions
 }
+
 type UploadLimits struct {
 	Count    int           `yaml:"max_uploads"`
 	Bytes    int64         `yaml:"max_bytes"`
 	Lifetime time.Duration `yaml:"lifetime"`
 }
+
 type uploads struct {
 	UploadLimits
 	now      func() time.Time
@@ -46,6 +49,7 @@ type uploads struct {
 	active   map[string]*pending
 	reserved int64
 }
+
 type pending struct {
 	mu sync.Mutex
 	record
@@ -58,6 +62,7 @@ func (r *Root) Service() *Root {
 	}
 	return r
 }
+
 func (r *Root) Binding() (string, error) {
 	st, err := r.Service().Files.Stat(".")
 	if err != nil {
@@ -101,7 +106,7 @@ func ensurePrivate(f Files) error {
 // Remove only known, private work files. Unknown children prevent rmdir.
 func removeUpload(f Files, dir string) error {
 	for _, part := range []string{"/data/item", "/data", "/pending", "/record", ""} {
-		if err := f.Remove(dir+part, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := f.Remove(dir + part); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -142,18 +147,25 @@ func (r *Root) Start(limits UploadLimits, now func() time.Time) error {
 		for _, name := range names {
 			id, ok := strings.CutPrefix(name, "tus-")
 			if !ok {
-				id = strings.TrimPrefix(id, "exec-")
+				switch {
+				case strings.HasPrefix(name, "exec-"):
+					id = strings.TrimPrefix(name, "exec-")
+				case strings.HasPrefix(name, "tmp-"):
+					id = strings.TrimPrefix(name, "tmp-")
+				default:
+					continue
+				}
 			}
 			if u, e := uuid.Parse(id); e != nil || u.String() != id {
 				continue
 			}
 			if !ok {
 				if strings.HasPrefix(name, "exec-") {
-					if e := r.Files.Remove(stage+name+"/item", false); e != nil && !errors.Is(e, os.ErrNotExist) {
+					if e := r.Files.Remove(stage + name + "/item"); e != nil && !errors.Is(e, os.ErrNotExist) {
 						return e
 					}
 				}
-				if err := r.Files.Remove(stage+name, false); err != nil {
+				if err := r.Files.Remove(stage + name); err != nil {
 					return err
 				}
 				continue
@@ -166,6 +178,7 @@ func (r *Root) Start(limits UploadLimits, now func() time.Time) error {
 		}
 	}
 }
+
 func uploadDir(id string) string { return stage + "tus-" + id }
 func dataName(id string) string  { return uploadDir(id) + "/data/item" }
 
@@ -228,6 +241,7 @@ func (r *Root) restoreUpload(id string) error {
 	}
 	return err
 }
+
 func (u *uploads) reserve(rec record) (*pending, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -243,6 +257,7 @@ func (u *uploads) reserve(rec record) (*pending, error) {
 	u.reserved += rec.Size
 	return p, nil
 }
+
 func (u *uploads) forget(p *pending) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -337,6 +352,7 @@ func (r *Root) CreateUpload(path string, size int64, o WriteOptions) (Upload, er
 	done = true
 	return rec.Upload, nil
 }
+
 func (r *Root) acquire(id string) (*pending, error) {
 	u := r.uploads
 	if u == nil {
@@ -361,6 +377,7 @@ func (r *Root) acquire(id string) (*pending, error) {
 	}
 	return p, nil
 }
+
 func (r *Root) Upload(id string) (Upload, error) {
 	p, err := r.acquire(id)
 	if err != nil {
@@ -369,6 +386,7 @@ func (r *Root) Upload(id string) (Upload, error) {
 	defer p.mu.Unlock()
 	return p.Upload, nil
 }
+
 func (r *Root) Append(ctx context.Context, id string, offset, length int64, reader io.Reader) (Upload, error) {
 	p, err := r.acquire(id)
 	if err != nil {

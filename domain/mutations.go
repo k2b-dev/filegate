@@ -156,7 +156,7 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) error {
 				}
 			}
 		}
-		if err := r.Files.Remove(name, false); err != nil {
+		if err := r.Files.Remove(name); err != nil {
 			return err
 		}
 		completed++

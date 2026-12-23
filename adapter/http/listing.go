@@ -3,13 +3,14 @@ package httpadapter
 import (
 	"context"
 	"encoding/json"
-	api "github.com/k2b-dev/filegate/v8/api/v1"
-	"github.com/k2b-dev/filegate/v8/domain"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	api "github.com/k2b-dev/filegate/v8/api/v1"
+	"github.com/k2b-dev/filegate/v8/domain"
 )
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root, p string, q url.Values) error {
