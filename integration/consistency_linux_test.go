@@ -165,3 +165,33 @@ func TestExecutionGroupAndSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExecutionRestrictiveMkdirAndBatch(t *testing.T) {
+	x := executionFixture(t)
+	r := executionView(t, x)
+	if _, err := r.Mkdir("locked", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "0555"}}); !errors.Is(err, domain.ErrDirectoryPublish) {
+		t.Fatal(err)
+	}
+	if _, err := x.r.Stat("locked"); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if _, err := r.Mkdir("source", domain.DirectoryOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	put(t, r, "source/file", "content", domain.WriteOptions{})
+	if _, err := r.Copy(ctx, "source", "target", true); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.Stat("target/file"); err != nil || n.UID != executionUID {
+		t.Fatal(n, err)
+	}
+	if err := r.Remove(ctx, "target", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.r.Mkdir("closed", domain.DirectoryOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Copy(ctx, "source", "closed/denied", true); !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+}

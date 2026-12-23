@@ -17,6 +17,7 @@ import (
 )
 
 type Files struct {
+	dirty          map[int]*os.File
 	workers        chan struct{}
 	workerTimeout  time.Duration
 	root           *os.File
@@ -207,7 +208,7 @@ func (f *Files) Rename(a, b string, replace bool) error {
 	if f.searchOnly {
 		return nil
 	}
-	if e = errors.Join(bd.Sync(), ad.Sync()); e != nil {
+	if e = errors.Join(f.syncParent(bd), f.syncParent(ad)); e != nil {
 		return fmt.Errorf("%w: %v", domain.ErrUncertain, e)
 	}
 	return nil
@@ -235,7 +236,7 @@ func (f *Files) Remove(p string) error {
 	if f.searchOnly {
 		return nil
 	}
-	if e = d.Sync(); e != nil {
+	if e = f.syncParent(d); e != nil {
 		return fmt.Errorf("%w: %v", domain.ErrUncertain, e)
 	}
 	return nil
@@ -354,4 +355,52 @@ func (f *Files) ReopenUpload(p string) (*os.File, error) {
 		}
 	}
 	return f.Open(p, os.O_RDWR, 0)
+}
+
+// BatchDirectorySync is scoped to one depth-first mutation. Keep at most one
+// parent per depth plus staging. Never defer file data sync or upload records.
+func (f *Files) BatchDirectorySync() (domain.Files, func() error) {
+	view := *f
+	view.dirty = make(map[int]*os.File)
+	return &view, view.flush
+}
+
+func (f *Files) flush() error {
+	var result error
+	for k, d := range f.dirty {
+		if err := errors.Join(d.Sync(), d.Close()); err != nil {
+			result = domain.ErrUncertain
+		}
+		delete(f.dirty, k)
+	}
+	return result
+}
+
+func (f *Files) syncParent(d *os.File) error {
+	if f.dirty == nil {
+		return d.Sync()
+	}
+	key := strings.Count(d.Name(), "/") + 1
+	if d.Name() == "." {
+		key = 0
+	}
+	if privatePath(d.Name()) {
+		key = -1
+	}
+	var err error
+	if prev := f.dirty[key]; prev != nil {
+		a, e := directoryIdentity(prev)
+		b, e2 := directoryIdentity(d)
+		if e == nil && e2 == nil && a == b {
+			return nil
+		}
+		err = errors.Join(prev.Sync(), prev.Close())
+		delete(f.dirty, key)
+	}
+	fd, e := unix.FcntlInt(d.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if e != nil {
+		return errors.Join(err, d.Sync())
+	}
+	f.dirty[key] = os.NewFile(uintptr(fd), d.Name())
+	return err
 }

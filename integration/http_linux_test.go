@@ -472,3 +472,41 @@ func TestKeepAliveStallAndEarlyRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type stalledPage struct {
+	*httptest.ResponseRecorder
+	writing, release chan struct{}
+	deadline         bool
+}
+
+func (p *stalledPage) SetWriteDeadline(t time.Time) error { p.deadline = !t.IsZero(); return nil }
+func (p *stalledPage) Write(b []byte) (int, error) {
+	close(p.writing)
+	<-p.release
+	return p.ResponseRecorder.Write(b)
+}
+func TestMaterializedPageReleasesSlot(t *testing.T) {
+	x := setup(t)
+	l := adapter.Defaults()
+	l.Scans = 1
+	h, e := adapter.New(x.r, adapter.Options{Token: token, Limits: l})
+	if e != nil {
+		t.Fatal(e)
+	}
+	req := func() *http.Request {
+		r := httptest.NewRequest("GET", "/v1/entries", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		return r
+	}
+	p := &stalledPage{ResponseRecorder: httptest.NewRecorder(), writing: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(p, req()) }()
+	<-p.writing
+	other := httptest.NewRecorder()
+	h.ServeHTTP(other, req())
+	close(p.release)
+	<-done
+	if !p.deadline || other.Code != 200 {
+		t.Fatal(p.deadline, other.Code)
+	}
+}

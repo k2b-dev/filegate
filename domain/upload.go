@@ -174,6 +174,19 @@ func (r *Root) Start(limits UploadLimits, now func() time.Time) error {
 	if err := ensurePrivate(r.Files); err != nil {
 		return err
 	}
+	// Exercise the actual filesystem operation before accepting a large upload.
+	probe := stage + "tmp-" + newID()
+	if err := r.Files.Mkdir(probe, 0700); err != nil {
+		return err
+	}
+	target := stage + "tmp-" + newID()
+	if err := r.Files.Rename(probe, target, false); err != nil {
+		_ = r.Files.Remove(probe)
+		return fmt.Errorf("atomic no-replace rename unavailable: %w", err)
+	}
+	if err := r.Files.Remove(target); err != nil {
+		return err
+	}
 	if limits.Count > 0 {
 		if limits.Bytes <= 0 || limits.Lifetime <= 0 {
 			return ErrInvalid

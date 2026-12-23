@@ -120,6 +120,8 @@ func classify(err error) failure {
 		return failure{400, "invalid_argument"}
 	case errors.Is(err, domain.ErrDisabled):
 		return failure{403, "disabled"}
+	case errors.Is(err, domain.ErrDirectoryPublish):
+		return failure{403, "directory_publication_denied"}
 	case errors.Is(err, os.ErrPermission):
 		return failure{403, "forbidden"}
 	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
@@ -148,7 +150,7 @@ func classify(err error) failure {
 		return failure{409, "cross_device"}
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return failure{507, "insufficient_storage"}
-	case os.IsTimeout(err):
+	case os.IsTimeout(err), errors.Is(err, context.DeadlineExceeded):
 		return failure{408, "timeout"}
 	}
 	return failure{500, "internal_error"}

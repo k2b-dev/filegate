@@ -107,6 +107,9 @@ type packetReader struct {
 
 type executionFiles struct {
 	*Files
+	*worker
+}
+type worker struct {
 	conn     *net.UnixConn
 	reader   packetReader
 	cmd      *exec.Cmd
@@ -244,7 +247,7 @@ func (f *Files) WithExecution(ctx context.Context, uid, gid uint32, groups []uin
 		conn.Close()
 		return nil, nil, fmt.Errorf("start Unix execution worker: %w", err)
 	}
-	e := &executionFiles{Files: f, conn: conn, cmd: cmd, done: make(chan struct{}), uid: uid, gid: gid}
+	e := &executionFiles{Files: f, worker: &worker{conn: conn, cmd: cmd, done: make(chan struct{}), uid: uid, gid: gid}}
 	release = false
 	go func() { _ = cmd.Wait(); <-f.workers; close(e.done) }()
 	go func() {
@@ -392,6 +395,13 @@ func (e *executionFiles) Stat(p string) (os.FileInfo, error) {
 	return f.Stat()
 }
 
+// Keep the credentialed adapter around the scoped sync batch.
+func (e *executionFiles) BatchDirectorySync() (domain.Files, func() error) {
+	view := *e.Files
+	view.dirty = make(map[int]*os.File)
+	return &executionFiles{Files: &view, worker: e.worker}, view.flush
+}
+
 // Keep the actual parents open for fsync. The worker must independently
 // resolve them with the actor's credentials and match the pinned identities.
 func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
@@ -427,7 +437,7 @@ func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
 		result = domain.ErrUncertain
 	}
 	for _, d := range dirs {
-		if err := d.Sync(); err != nil {
+		if err := e.syncParent(d); err != nil {
 			result = domain.ErrUncertain
 		}
 	}

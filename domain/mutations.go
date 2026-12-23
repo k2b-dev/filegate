@@ -54,8 +54,26 @@ func (r *Root) Move(p, target string) (Node, error) {
 	return r.describe(target, st), nil
 }
 
-func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (Node, error) {
-	p, err := validWrite(p)
+// A recursive operation always flushes pinned parents, including after a
+// partial failure. Adapters without batching sync each mutation immediately.
+func (r *Root) mutationView(recursive bool) (*Root, func(*error)) {
+	if batch, ok := r.Files.(interface{ BatchDirectorySync() (Files, func() error) }); ok && recursive {
+		files, flush := batch.BatchDirectorySync()
+		view := *r
+		view.Files = files
+		return &view, func(err *error) {
+			if e := flush(); e != nil {
+				*err = errors.Join(ErrUncertain, *err)
+			}
+		}
+	}
+	return r, func(*error) {}
+}
+
+func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (result Node, err error) {
+	r, finish := r.mutationView(recursive)
+	defer finish(&err)
+	p, err = validWrite(p)
 	if err != nil {
 		return Node{}, err
 	}
@@ -117,7 +135,7 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (Node
 			return Node{}, ErrInvalid
 		}
 	}
-	result, err := copyOne(p, target, source)
+	result, err = copyOne(p, target, source)
 	if err != nil || !source.IsDir() {
 		return result, err
 	}
@@ -132,8 +150,10 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (Node
 	return result, partial(completed, err)
 }
 
-func (r *Root) Remove(ctx context.Context, p string, recursive bool) error {
-	p, err := r.mutable(p)
+func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error) {
+	r, finish := r.mutationView(recursive)
+	defer finish(&err)
+	p, err = r.mutable(p)
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@ package domain
 
 import (
 	"errors"
-
 	"os"
 	"path"
 	"reflect"
@@ -44,7 +43,7 @@ func chmod(f *os.File, mode os.FileMode) error {
 func verifyMode(f *os.File, mode os.FileMode) error {
 	st, e := f.Stat()
 	if e != nil {
-		return e
+		return ErrUncertain
 	}
 	// Linux can silently clear setgid when the caller lacks group membership.
 	if UnixMode(st.Mode()) != UnixMode(mode) {

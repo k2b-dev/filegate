@@ -46,9 +46,9 @@ func (b *progressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (h *Handler) body(w http.ResponseWriter, r *http.Request) (io.Reader, func()) {
+func (h *Handler) body(w http.ResponseWriter, r *http.Request) (*progressReader, func()) {
 	c := http.NewResponseController(w)
-	b := &progressReader{Reader: r.Body, controller: c, idle: h.opts.Limits.TransferIdle, remaining: r.ContentLength, stopped: make(chan struct{})}
+	b := &progressReader{Reader: r.Body, controller: c, idle: h.opts.Limits.TransferIdle, remaining: r.ContentLength}
 	return b, func() {
 		if b.remaining == 0 {
 			_ = c.SetReadDeadline(time.Time{})
@@ -106,8 +106,9 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request, root *domain.Root,
 	if r.ContentLength > root.MaxBytes {
 		return domain.ErrLimit
 	}
-	body, done := h.body(w, r)
+	incoming, done := h.body(w, r)
 	defer done()
+	var body io.Reader = incoming
 	if size >= 0 {
 		if r.ContentLength >= 0 && r.ContentLength != size {
 			return domain.ErrInvalid

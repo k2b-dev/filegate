@@ -284,7 +284,8 @@ func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root *domain.Root,
 		return err
 	}
 	body, done := h.body(w, r)
-	defer func() { <-h.uploads; close(body.(*progressReader).stopped) }()
+	body.stopped = make(chan struct{})
+	defer func() { <-h.uploads; close(body.stopped) }()
 	defer done()
 	u, err = root.Append(r.Context(), id, int64(offset), r.ContentLength, body)
 	if err != nil {

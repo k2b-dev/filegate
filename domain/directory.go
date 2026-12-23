@@ -10,6 +10,7 @@ import (
 	"syscall"
 )
 
+var ErrDirectoryPublish = fmt.Errorf("directory publication requires write access to the prepared directory and its parent: %w", os.ErrPermission)
 var ErrCrossDevice = errors.New("root staging and target must be on the same filesystem")
 
 type DirectoryACLs struct {
@@ -100,6 +101,9 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 	if e = r.Files.Rename(temp, p, false); e != nil {
 		if errors.Is(e, os.ErrExist) {
 			return Node{}, r.classifyPathConflict(p, e)
+		}
+		if errors.Is(e, os.ErrPermission) {
+			return Node{}, ErrDirectoryPublish
 		}
 		if errors.Is(e, syscall.EXDEV) {
 			return Node{}, ErrCrossDevice
