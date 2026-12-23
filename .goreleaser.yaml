@@ -2,6 +2,9 @@ version: 2
 
 project_name: filegate
 
+snapshot:
+  version_template: "{{ incpatch .Version }}-SNAPSHOT-{{ .ShortCommit }}"
+
 builds:
   - id: filegate
     main: ./cmd/filegate

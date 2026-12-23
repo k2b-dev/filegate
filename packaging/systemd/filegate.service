@@ -1,6 +1,7 @@
 [Unit]
 Description=Filegate filesystem gateway
 After=network-online.target
+RequiresMountsFor=/srv/filegate/cloud
 Wants=network-online.target
 
 [Service]
