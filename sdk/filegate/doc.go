@@ -1,5 +1,3 @@
-// Package filegate provides a portable backend client for the Filegate HTTP API.
-// Client and Root expose authenticated operations and direct transfer leases;
-// stable-ID reads target an object within an indexed managed root. Raw methods
-// preserve non-success HTTP responses for callers to inspect.
+// Package filegate provides a backend client for one Filegate directory.
+// Signed transfers use a separate HTTP client and never send the backend token.
 package filegate

@@ -1,0 +1,102 @@
+// Browser receives only scoped links. Backend calls stay in this Node process.
+import { chromium } from "playwright-core";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { readFile, writeFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { Filegate, entryPath } from "../dist/index.js";
+import { daemon } from "./daemon.mjs";
+
+const site = createServer(async (req, res) => {
+  if (["/browser.js", "/utils.js"].includes(req.url)) {
+    res.setHeader("Content-Type", "text/javascript");
+    res.end(await readFile(new URL("../dist" + req.url, import.meta.url)));
+  } else res.end("<!doctype html><title>Filegate client test</title>");
+}).listen(0, "127.0.0.1");
+await once(site, "listening");
+let browser, service;
+try {
+  const origin = "http://127.0.0.1:" + site.address().port;
+  service = await daemon(origin);
+  const files = new Filegate({ baseUrl: service.origin, token: service.token });
+  browser = await chromium.launch({ executablePath: process.env.CHROME });
+  const page = await browser.newPage();
+  await page.goto(origin);
+  const headers = [];
+  page.on("request", (r) => {
+    if (r.url().startsWith(service.origin)) headers.push(r.headers());
+  });
+  await files.mkdir("shared", { ownership: { dirMode: "2770" } });
+  const direct = await files.directUpload("shared/direct", 6);
+  await page.evaluate(async (url) => {
+    const { putDirect } = await import("/browser.js");
+    await putDirect(url, "abcdef");
+  }, direct.url);
+  const link = await files.directDownload("shared/direct");
+  assert.deepEqual(
+    await page.evaluate(async (url) => {
+      const head = await fetch(url, { method: "HEAD", credentials: "omit" });
+      const r = await fetch(url, { headers: { Range: "bytes=1-3" }, credentials: "omit" });
+      return [head.headers.get("content-length"), r.status, await r.text()];
+    }, link.url),
+    ["6", 206, "bcd"],
+  );
+
+  const upload = await files.createUpload("shared/big", 10);
+  const run = (url, interrupt) =>
+    page.evaluate(
+      async ({ url, interrupt }) => {
+        const { resume, sourceOf } = await import("/browser.js");
+        const file = new File(["1234567890"], "large", { lastModified: 123 });
+        const controller = new AbortController();
+        const progress = [];
+        try {
+          await resume(url, file, {
+            source: sourceOf(file),
+            chunkSize: 4,
+            signal: controller.signal,
+            progress(sent, confirmed) {
+              progress.push([sent, confirmed]);
+              if (interrupt && confirmed === 4) controller.abort();
+            },
+          });
+        } catch (err) {
+          if (!controller.signal.aborted) throw err;
+        }
+        return progress;
+      },
+      { url, interrupt },
+    );
+  const before = await run(upload.url, true);
+  assert(before.some(([sent, confirmed]) => sent > confirmed));
+  assert.equal((await files.upload(upload.id)).offset, 4);
+  await service.stop();
+  await service.start();
+  const lease = await files.renew(upload.id);
+  const after = await run(lease.url, false);
+  assert.deepEqual(after[0], [4, 4]);
+  assert.deepEqual(after.at(-1), [10, 10]);
+  assert.equal((await files.contentRaw("shared/big")).status, 404);
+  await files.commit(upload.id);
+  assert.equal(await (await files.read("shared/big")).text(), "1234567890");
+  assert(headers.length > 0 && headers.every((h) => !h.authorization && !h.cookie));
+  await writeFile(Buffer.concat([Buffer.from(service.base + "/tree/shared/"), Buffer.from([255])]), "raw");
+  const nodes = await Array.fromAsync(files.stream("shared"));
+  const raw = nodes.find((n) => n.pathBytes);
+  assert(raw);
+  assert.equal(await (await files.read(entryPath(raw))).text(), "raw");
+  await files.copy(entryPath(raw), "copy");
+  await files.move("copy", "moved");
+  assert.equal((await files.search(".", "move")).items.length, 1);
+  await files.remove("shared", true);
+  console.log(
+    "Chromium: PUT, HEAD, Range, tus progress, cancel, restart, resume, commit and TS backend passed",
+  );
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    site.close();
+    await service?.dispose();
+  }
+}

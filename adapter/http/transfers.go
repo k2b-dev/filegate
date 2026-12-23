@@ -68,6 +68,9 @@ func (h *Handler) verify(raw string, preflight bool) (grant, error) {
 	return g, nil
 }
 func (h *Handler) transfers(w http.ResponseWriter, r *http.Request, root *domain.Root) error {
+	if r.URL.Path != "/v1/uploads/direct" && r.URL.Path != "/v1/downloads/direct" && (!h.opts.Tus || root.Config.ReadOnly) {
+		return domain.ErrDisabled
+	}
 	actor := root.Execution()
 	route := r.Method + " " + r.URL.Path
 	switch route {
