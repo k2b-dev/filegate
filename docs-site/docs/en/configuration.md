@@ -58,6 +58,10 @@ limits:
   uploads: 16
   downloads: 64
   scans: 4
+  mutations: 2
+  mutation_time: 1h
+  stream_entries: 1000000
+  takeover_timeout: 2s
   entries: 100000
   depth: 128
   page: 100
@@ -91,12 +95,20 @@ tus:
   `worker_timeout` deadline. Enabling `execution`
   requires a privileged service. See [Permissions](/docs/en/permissions).
 - `entries` and `depth` bound visits and recursion. `scan_time` bounds browsing
-  and search. `search_hits` limits matches before pagination. Keep `page` at
+  and search on sorted pages. Streaming uses `stream_entries` and the
+  progress deadline instead. `search_hits` limits matches before pagination. Keep `page` at
   or below `max_page`.
+- `mutations` limits concurrent copy and delete operations. `mutation_time`
+  is a cooperative deadline for each. A kernel operation can take longer.
+- `takeover_timeout` bounds the wait for an interrupted PATCH to release its
+  slot. A caller that receives 423 should probe the offset again.
 - `lease` and `max_lease` set the default and maximum signed link lifetimes
   in whole seconds. A request can specify `expiresIn` in seconds.
 - `tus.enabled` defaults to false. Enabling it requires writes and a public
   origin. `max_uploads` and `max_bytes` cap pending IDs and their combined
   declared sizes. These reservations do not allocate disk space. `lifetime`
   runs from creation or the last confirmed progress. `cleanup` sets the
-  interval between expiration checks.
+  interval between expiration checks. Lower limits apply to new reservations.
+  Existing uploads keep their reservations and can finish. A request larger
+  than either byte limit receives 413. Temporary exhaustion returns 503 with
+  `Retry-After`.

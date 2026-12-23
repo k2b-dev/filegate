@@ -26,15 +26,23 @@ Request `GET /v1/entries?path=.&stream=true`. Read one JSON record per line
 in filesystem order. Each `entry` contains a node. Only `{"done":true}`
 confirms completion. A `failure` record or a disconnected stream means the
 listing is incomplete. Close the request to stop enumeration. Streaming
-does not support sorting, filtering or pagination.
+does not support sorting, filtering or pagination. The separate
+`stream_entries` limit bounds visits. The write deadline resets on progress.
+A renamed or replaced parent can invalidate an enumeration. Request it again
+using its current path.
 
 ## Find a name
 
 `GET /v1/search?path=projects&q=report` matches a case-insensitive substring
 of each base name below `projects`. A nonempty query is required. Search uses
 the same page options as entries. Traversal stops at the configured time,
-entry, depth or match limit. A failed search returns an error. Narrow the
-subtree or adjust [the limits](/docs/en/configuration) and retry.
+entry, depth or match limit. A page with `incomplete: true` contains only the
+observed matches. The `reason` is `limit`, `timeout` or `permission`. When
+present, `skipped` counts inaccessible entries or subtrees. A missing child
+can disappear between reads. An inaccessible starting directory still fails.
+Pagination applies to the observed matches, so even the last page can be
+incomplete. Narrow the subtree or adjust [the limits](/docs/en/configuration)
+and retry. Never infer absence from an incomplete search.
 
 `GET /v1/capacity` reports total and available filesystem bytes. These values
 include effects of other users of the mount.

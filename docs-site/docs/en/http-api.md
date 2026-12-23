@@ -13,7 +13,7 @@ authorization. Use JSON for control bodies and raw bytes for content.
 
 A path is relative to the configured directory. Use `.` for root reads.
 Send either `path` or `pathBytes` (unpadded base64url of the original bytes).
-Absolute paths, parent traversal, NUL, `.filegate` and components starting with
+Each component can contain up to 255 bytes. Absolute paths, parent traversal, NUL, `.filegate` and components starting with
 `.fg-` are reserved. Use query parameters for reads, DELETE and content PUT.
 For other mutations the table identifies the location.
 
@@ -56,12 +56,18 @@ options and expiration. No execution header or extra query is allowed.
 Signed GET permits HEAD. Signed PATCH permits HEAD and supports
 `X-HTTP-Method-Override`. OPTIONS advertises `Tus-Version: 1.0.0`,
 `Tus-Extension: expiration` and `Tus-Max-Size` on a tus URL.
+A CORS preflight from an allowed origin returns 204 without upload metadata.
+The actual transfer always checks its signature and expiry. Send OPTIONS
+without `Access-Control-Request-Method` for tus discovery.
 See [transfer steps](/docs/en/uploads-downloads).
 
 ## Failures
 
 Control errors contain `error` and `message`, with `completed` for partial
-recursive operations. HEAD has no body. A stream can fail after headers have
+recursive operations. Search can return HTTP 200 with an `incomplete` page.
+An `outcome_unknown` error means a mutation may already have taken effect.
+Inspect the destination, source and permissions before deciding how to proceed.
+HEAD has no body. A stream can fail after headers have
 been sent. An invalid range returns 416.
 
 | Status | Action |

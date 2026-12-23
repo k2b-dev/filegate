@@ -21,7 +21,8 @@ prefix alone does not identify a compatible service.
   a lossy display label as an identifier.
 - Use `GET /v1/entries` for sorted pages or `stream=true` for immediate NDJSON.
   Only a terminal done record confirms completeness. A new request sees the
-  current tree. Recheck paths after external modifications.
+  current tree. Recheck paths after external modifications. For search, check
+  `incomplete`, `reason` and `skipped` before interpreting an empty page.
 - For directory provisioning, post `path` and `ownership` to `/v1/directories`.
   Pair uid and gid. Use `dirMode` such as `0700` or `2770` and `acl.default`
   for shared children. Specify `acl.access` separately. Confirm kernel values.
@@ -40,7 +41,9 @@ allowlist. Treat signed URLs as secrets. Never log, persist or share them.
    in the authorized backend. Use `resume` from `@k2b/filegate/browser` or
    `filegate.Resume`. Check the original source before resuming.
 3. On link expiry reauthorize, POST `{}` to `/v1/uploads/{id}/lease` and
-   resume from HEAD. Do not start another upload automatically.
+   resume from HEAD. Use a single sender per ID. A replacement PATCH may
+   interrupt a previous body read. Respect Retry-After and handle TransferError.
+   Do not start another upload automatically.
 4. After the last confirmed byte, check permission again and POST `{}` to
    `/v1/uploads/{id}/commit`. Only a confirmed commit means saved. A missing
    ID or existing path after a lost response leaves the outcome uncertain.
@@ -52,6 +55,7 @@ Start with `root`, `auth.token_file` and `read_only: true`. For writes, set
 `read_only: false` and configure a separate service-owned `0700` staging
 directory on the same mount outside the NFS export. Validate as the service
 user. Run `filegate status` after starting. Keep the listener private.
+Check `maintenanceError` for isolated uploads and pending cleanup.
 Check local filesystem visibility separately from NFS client cache behavior.
 
 See [HTTP](https://filegate.dev/docs/en/http-api),

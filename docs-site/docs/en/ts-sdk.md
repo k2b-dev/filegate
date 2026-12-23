@@ -54,3 +54,14 @@ Use `files.as({ uid, gid, groups })` for a scoped client. `raw` and `contentRaw`
 return HTTP responses including failures. Higher-level calls throw
 `FilegateError` for HTTP errors. Configure `fetch` and `timeoutMs` in the
 constructor. A request signal takes precedence over the optional timeout.
+
+The configured timeout covers the whole request including its body. In Node,
+`write` and `putDirect` accept a web `ReadableStream`. Check `page.incomplete`,
+`reason` and `skipped` on search results.
+
+The browser module exports `TransferError` with `status`, `retryable` and
+`retryAfterMs`. Status zero indicates a transport failure. `FilegateError` also
+exposes `retryAfterMs`. Forward the optional signal from `renew(signal)` to
+your authorization request. Throw a typed HTTP error for a rejection.
+Temporary errors and network failures share the configured retry budget.
+Cancellation stops the helper even if the renewal callback is still pending.

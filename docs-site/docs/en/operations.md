@@ -35,12 +35,16 @@ Keep the published port private. The Caddy example forwards only direct requests
 ## Investigate failures
 
 - A startup error about staging can mean a second daemon, a different mount,
-  unsafe permissions, an unrelated layout or a corrupt upload. Stop writers
+  unsafe permissions, an unrelated layout or missing atomic rename support. Stop writers
   and back up the private directory before inspecting it. Restore matching
   settings and data together. Never pad a short file to the expected offset.
 - Check `maintenanceError` in the authenticated status and service logs for
-  cleanup failures. Check free space, ownership and mount health.
+  cleanup failures. Filegate isolates damaged or mismatched upload records
+  individually. It retains their private files for inspection and omits the
+  IDs from active transfers. The warning remains until a clean restart.
+  Check free space, ownership and mount health. Back up the staging directory
+  before repairing it while stopped. Never move it to a different export.
 - Disabling tus stops expiration processing and leaves pending transfers on disk.
-  Re-enabling it checks their original tree, limits and expiration.
+  Re-enabling it checks their original tree and expiration.
 - For a consistent backup, pause external writers too. Account for unfinished
   uploads and preserve Linux ownership, modes and ACLs.

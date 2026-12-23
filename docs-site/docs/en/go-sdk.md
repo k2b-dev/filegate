@@ -63,3 +63,9 @@ confirmed bytes. Cancel through the context. Options include `HTTP`,
 A nil result means the bytes have transferred. Only a successful
 `client.Commit(ctx, id)` confirms publication. Handle a lost response as
 [an uncertain outcome](/docs/en/uploads-downloads).
+
+Use `errors.As` with `*filegate.TransferError` for transfer status,
+`Retryable` and `RetryAfter`. Status zero indicates a transport failure.
+`*filegate.Error` also carries `RetryAfter` as a duration. Return the original
+client error from `Renew` so temporary failures share the bounded retry budget.
+Check `Page.Incomplete`, `Reason` and `Skipped` before using search results.

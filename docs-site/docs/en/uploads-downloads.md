@@ -61,3 +61,14 @@ Canceling in the browser stops transmission. An authorized backend can
 discard private bytes with DELETE on the ID. Otherwise the daemon removes
 expired transfers. For examples see the [browser helper](/docs/en/ts-sdk)
 and [Go client](/docs/en/go-sdk).
+
+HEAD, status and lease renewal can observe the last confirmed offset during
+a PATCH. A second authorized PATCH at the same offset can interrupt the first
+body read. Use one sender per ID. An authorized DELETE also interrupts a body
+read. Synchronization and publication remain exclusive. An interrupted chunk
+may need complete retransmission. Bound chunk sizes accordingly.
+
+A successful publication remains successful if private cleanup needs another
+attempt. Check `maintenanceError` on the system endpoint. The daemon retries
+cleanup during maintenance. A failed record sync must complete before a later
+HEAD can confirm its new offset.
