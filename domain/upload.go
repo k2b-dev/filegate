@@ -422,7 +422,7 @@ func (r *Root) Append(ctx context.Context, id string, offset, length int64, read
 	if n == 0 {
 		return p.Upload, nil
 	}
-	if err = f.Sync(); err != nil {
+	if err = r.Files.SyncFile(f); err != nil {
 		return p.Upload, err
 	}
 	rec := p.record

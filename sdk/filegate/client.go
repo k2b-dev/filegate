@@ -159,9 +159,15 @@ func (c *Client) Stat(ctx context.Context, p string) (Node, error) {
 }
 func listing(p string, o ListingOptions) url.Values {
 	q := query(p)
-	q.Set("sort", o.Sort)
-	q.Set("order", o.Order)
-	q.Set("type", o.Type)
+	if o.Sort != "" {
+		q.Set("sort", o.Sort)
+	}
+	if o.Order != "" {
+		q.Set("order", o.Order)
+	}
+	if o.Type != "" {
+		q.Set("type", o.Type)
+	}
 	if o.Limit != 0 {
 		q.Set("limit", strconv.Itoa(o.Limit))
 	}

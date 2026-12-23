@@ -170,7 +170,7 @@ func (r *Root) publish(tmp, p string, f *os.File, o WriteOptions) (Node, error) 
 	if err = r.preparePublication(p, f, exists, o.Ownership, o.AccessACL); err != nil {
 		return Node{}, err
 	}
-	if err = f.Sync(); err != nil {
+	if err = r.Files.SyncFile(f); err != nil {
 		return Node{}, err
 	}
 	n, err := r.describeFile(p, f)

@@ -13,23 +13,28 @@ import (
 // TransferOptions controls a sequential upload. Renew must reauthorize the
 // same upload ID. Progress reports bytes read locally and confirmed remotely.
 type TransferOptions struct {
-	HTTP        *http.Client
-	ChunkSize   int64
-	Timeout     time.Duration
-	RetryDelays []time.Duration
-	Renew       func(context.Context) (string, error)
-	Progress    func(sent, confirmed int64)
+	HTTP          *http.Client
+	ChunkSize     int64
+	Timeout       time.Duration           // inactivity during a request
+	ConfirmSource func(io.ReaderAt) error // required for an already populated upload
+	RetryDelays   []time.Duration
+	Renew         func(context.Context) (string, error)
+	Progress      func(sent, confirmed int64)
 }
 
 type progress struct {
 	r           io.Reader
 	start, sent int64
 	fn          func(int64, int64)
+	tick        func()
 }
 
 func (p *progress) Read(b []byte) (int, error) {
 	n, err := p.r.Read(b)
 	p.sent += int64(n)
+	if n > 0 {
+		p.tick()
+	}
 	if n > 0 && p.fn != nil {
 		p.fn(p.start+p.sent, p.start)
 	}
@@ -40,11 +45,15 @@ var errTransport = errors.New("transfer request failed")
 var errOffset = errors.New("unexpected tus length or offset")
 
 func request(ctx context.Context, client *http.Client, link string, data io.ReaderAt, offset, length int64, o TransferOptions) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := time.AfterFunc(o.Timeout, cancel)
+	defer timer.Stop()
 	method := "HEAD"
 	var body io.Reader
 	if offset >= 0 {
 		method = "PATCH"
-		body = &progress{r: io.NewSectionReader(data, offset, length), start: offset, fn: o.Progress}
+		body = &progress{r: io.NewSectionReader(data, offset, length), start: offset, fn: o.Progress, tick: func() { timer.Reset(o.Timeout) }}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, link, body)
 	if err != nil || req.URL.User != nil || req.URL.Host == "" || (req.URL.Scheme != "https" && req.URL.Scheme != "http") {
@@ -79,6 +88,11 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 	if size < 0 || o.Timeout < 0 || o.ChunkSize < 1 || data == nil {
 		return errors.New("invalid upload options")
 	}
+	for _, delay := range o.RetryDelays {
+		if delay < 0 {
+			return errors.New("invalid retry delay")
+		}
+	}
 	client := transport(o.HTTP)
 	offset, confirmed := int64(-1), int64(-1)
 	attempts := 0
@@ -87,9 +101,7 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 		if offset >= 0 {
 			length = min(o.ChunkSize, size-offset)
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, o.Timeout)
-		res, err := request(reqCtx, client, link, data, offset, length, o)
-		cancel()
+		res, err := request(ctx, client, link, data, offset, length, o)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -112,6 +124,14 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 				}
 			} else if status != 204 || next != offset+length {
 				return errOffset
+			}
+			if confirmed < 0 && next > 0 {
+				if o.ConfirmSource == nil {
+					return errors.New("confirm the original upload source before resuming")
+				}
+				if err := o.ConfirmSource(data); err != nil {
+					return err
+				}
 			}
 			if next > confirmed {
 				attempts = 0

@@ -3,10 +3,12 @@
 package integration_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -148,7 +150,12 @@ func TestGoResumeAndStream(t *testing.T) {
 	}
 	s.now.Add(61)
 	first := int64(-1)
-	err = sdk.Resume(ctx, expired.URL, data, 9, sdk.TransferOptions{ChunkSize: 3, Renew: func(c context.Context) (string, error) {
+	err = sdk.Resume(ctx, expired.URL, data, 9, sdk.TransferOptions{ChunkSize: 3, ConfirmSource: func(src io.ReaderAt) error {
+		if src != data {
+			return errors.New("wrong source")
+		}
+		return nil
+	}, Renew: func(c context.Context) (string, error) {
 		l, e := s.c.Renew(c, u.ID, sdk.LeaseOptions{})
 		return l.URL, e
 	}, Progress: func(_, n int64) {
@@ -238,5 +245,83 @@ func TestReadOnlyAndExternalChanges(t *testing.T) {
 	}
 	if _, err = s.c.Stat(ctx, "other"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDirectLinkScope(t *testing.T) {
+	x := setup(t)
+	s := serve(t, x, false)
+	u, e := s.c.DirectUpload(ctx, "out", 3, sdk.WriteOptions{}, sdk.LeaseOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	send(t, "PUT", u.URL+"?overwrite=true", "abc", 400)
+	send(t, "PUT", u.URL, "ab", 400)
+	send(t, "GET", u.URL, "", 403)
+	send(t, "PUT", u.URL, "abc", 201)
+	send(t, "PUT", u.URL, "xyz", 409)
+	l, e := s.c.DirectDownload(ctx, "out", sdk.LeaseOptions{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	send(t, "GET", l.URL, "", 416, "Range", "bytes=4-")
+	send(t, "HEAD", l.URL, "", 200)
+	for _, other := range []struct {
+		x   *fixture
+		key string
+	}{{x, "rotated"}, {setup(t), token}} {
+		h, e := adapter.New(other.x.r, adapter.Options{Token: other.key, PublicURL: s.URL, Limits: adapter.Defaults()})
+		if e != nil {
+			t.Fatal(e)
+		}
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, httptest.NewRequest("GET", l.URL, nil))
+		if res.Code != 401 {
+			t.Fatal(res.Code)
+		}
+	}
+	s.now.Add(61)
+	send(t, "HEAD", l.URL, "", 401)
+	for _, route := range []string{"entries?path=.&stream=maybe", "entries?path=.&limit=1&limit=2", "stat?path=.&bogus=x", "content?path=out&overwrite=true"} {
+		send(t, "GET", s.URL+"/v1/"+route, "", 400, "Authorization", "Bearer "+token)
+	}
+}
+
+func TestUploadStallReleasesSlot(t *testing.T) {
+	x := setup(t)
+	l := adapter.Defaults()
+	l.Uploads = 1
+	l.TransferIdle = 750 * time.Millisecond
+	h, e := adapter.New(x.r, adapter.Options{Token: token, Limits: l})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := httptest.NewServer(h)
+	defer s.Close()
+	conn, e := net.Dial("tcp", s.Listener.Addr().String())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(conn, "PUT /v1/content?path=stall HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer %s\r\nExpect: 100-continue\r\nContent-Length: 10\r\nConnection: close\r\n\r\n", token)
+	r := bufio.NewReader(conn)
+	res, e := http.ReadResponse(r, nil)
+	if e != nil || res.StatusCode != 100 {
+		t.Fatal(res, e)
+	}
+	res.Body.Close()
+	auth := []string{"Authorization", "Bearer " + token}
+	if header := send(t, "PUT", s.URL+"/v1/content?path=other", "ok", 503, auth...); header.Get("Retry-After") != "2" {
+		t.Fatal(header)
+	}
+	res, e = http.ReadResponse(r, nil)
+	if e != nil || res.StatusCode != 408 {
+		t.Fatal(res, e)
+	}
+	res.Body.Close()
+	send(t, "PUT", s.URL+"/v1/content?path=other", "ok", 201, auth...)
+	if _, e = x.r.Stat("stall"); !os.IsNotExist(e) {
+		t.Fatal(e)
 	}
 }

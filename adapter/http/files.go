@@ -5,7 +5,7 @@ import (
 	"github.com/k2b-dev/filegate/v8/domain"
 	"net/http"
 	"net/url"
-	"strconv"
+	"slices"
 )
 
 func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Root) error {
@@ -13,8 +13,29 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 	if err != nil {
 		return domain.ErrInvalid
 	}
-	for _, vs := range q {
-		if len(vs) != 1 {
+	keys := []string{"path", "pathBytes"}
+	switch r.Method + " " + r.URL.Path {
+	case "GET /v1/entries", "GET /v1/search":
+		keys = append(keys, "limit", "offset", "sort", "order", "type")
+		if r.URL.Path == "/v1/search" {
+			keys = append(keys, "q")
+		} else {
+			keys = append(keys, "stream")
+		}
+	case "DELETE /v1/entries":
+		keys = append(keys, "recursive")
+	case "PUT /v1/content":
+		keys = append(keys, "overwrite")
+	case "GET /v1/acl", "PUT /v1/acl", "DELETE /v1/acl":
+		keys = append(keys, "scope")
+	case "POST /v1/directories", "POST /v1/move", "POST /v1/copy", "GET /v1/capacity":
+		keys = nil
+	}
+	for key, vs := range q {
+		if len(vs) != 1 || !slices.Contains(keys, key) || vs[0] == "" {
+			return domain.ErrInvalid
+		}
+		if (key == "overwrite" || key == "recursive" || key == "stream") && vs[0] != "true" && vs[0] != "false" {
 			return domain.ErrInvalid
 		}
 	}
@@ -47,11 +68,7 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 			v, err = root.Copy(r.Context(), src, dest, body.Recursive)
 		}
 	case "DELETE /v1/entries":
-		rec := q.Get("recursive")
-		if rec != "" && rec != "true" && rec != "false" {
-			return domain.ErrInvalid
-		}
-		err = root.Remove(r.Context(), p, rec == "true")
+		err = root.Remove(r.Context(), p, q.Get("recursive") == "true")
 		code = 204
 	case "GET /v1/stat":
 		v, err = root.Stat(p)
@@ -62,13 +79,7 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 	case "GET /v1/content", "HEAD /v1/content":
 		return h.content(w, r, root, p)
 	case "PUT /v1/content":
-		var opts domain.WriteOptions
-		if q.Has("overwrite") {
-			opts.Overwrite, err = strconv.ParseBool(q.Get("overwrite"))
-			if err != nil {
-				return domain.ErrInvalid
-			}
-		}
+		opts := domain.WriteOptions{Overwrite: q.Get("overwrite") == "true"}
 		return h.put(w, r, root, p, r.ContentLength, opts)
 	case "POST /v1/directories":
 		var body api.MkdirRequest

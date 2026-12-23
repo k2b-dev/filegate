@@ -45,7 +45,7 @@ func TestResumeLargeOffsetAfterLostResponse(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	if e := Resume(context.Background(), server.URL, tail{start}, start+3, TransferOptions{RetryDelays: []time.Duration{0}}); e != nil {
+	if e := Resume(context.Background(), server.URL, tail{start}, start+3, TransferOptions{ConfirmSource: func(io.ReaderAt) error { return nil }, RetryDelays: []time.Duration{0}}); e != nil {
 		t.Fatal(e)
 	}
 	if calls.Load() != 3 {

@@ -82,7 +82,7 @@ func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
 	if e = r.prepareDirectory(f, parent, inherited, aclUnsupported, o); e != nil {
 		return Node{}, e
 	}
-	if e = f.Sync(); e != nil {
+	if e = r.Files.SyncFile(f); e != nil {
 		return Node{}, e
 	}
 	st, e := f.Stat()

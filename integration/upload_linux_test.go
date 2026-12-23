@@ -109,11 +109,16 @@ type publishFiles struct {
 	loseReply      bool
 }
 
-func (f publishFiles) Rename(a, b string, replace bool) error {
-	if b == "out" && f.block != nil {
+func (f publishFiles) SyncFile(file *os.File) error {
+	if f.block != nil && !fileIsDirectory(file) {
 		close(f.block)
 		<-f.proceed
 	}
+	return f.Files.SyncFile(file)
+}
+func fileIsDirectory(file *os.File) bool { st, e := file.Stat(); return e == nil && st.IsDir() }
+
+func (f publishFiles) Rename(a, b string, replace bool) error {
 	if err := f.Files.Rename(a, b, replace); err != nil {
 		return err
 	}

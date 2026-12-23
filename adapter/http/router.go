@@ -188,6 +188,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
+	if r.URL.RawQuery != "" && (r.URL.Path == "/v1/system" || strings.HasPrefix(r.URL.Path, "/v1/uploads") || r.URL.Path == "/v1/downloads/direct") {
+		return domain.ErrInvalid
+	}
 	actor, err := requestExecution(r)
 	if err != nil {
 		return err
