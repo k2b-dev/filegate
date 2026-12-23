@@ -18,10 +18,21 @@ import (
 	"time"
 )
 
-func serve(parent context.Context, c Config) error {
+func checkLayout(c Config) error {
 	if c.Execution && os.Geteuid() != 0 {
 		return fmt.Errorf("execution requires a root service")
 	}
+	files, err := filesystem.Open(c.Root)
+	if err != nil {
+		return err
+	}
+	defer files.Close()
+	if c.ReadOnly {
+		return nil
+	}
+	return files.CheckStage(c.Staging)
+}
+func serve(parent context.Context, c Config) error {
 	token, e := c.token()
 	if e != nil {
 		return e

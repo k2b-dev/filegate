@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -86,8 +87,12 @@ func origin(s string) bool {
 	return e == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && s == u.Scheme+"://"+u.Host
 }
 func (c *Config) validate() error {
-	if _, _, e := net.SplitHostPort(c.Server.Listen); e != nil {
+	_, port, e := net.SplitHostPort(c.Server.Listen)
+	if e != nil {
 		return e
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return fmt.Errorf("invalid listen port")
 	}
 	if c.Server.PublicURL != "" && !origin(c.Server.PublicURL) {
 		return fmt.Errorf("invalid public_url")
@@ -151,18 +156,23 @@ func (c *Config) validate() error {
 	if l.FileBytes <= 0 || l.CopyBytes <= 0 || l.JSONBytes <= 0 || c.Tus.Bytes <= 0 {
 		return fmt.Errorf("invalid byte limit")
 	}
-	return nil
+	return checkLayout(*c)
 }
 func overlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+string(os.PathSeparator)) || strings.HasPrefix(b, a+string(os.PathSeparator)) || a == "/" || b == "/"
 }
 func (c Config) token() (string, error) {
-	b, e := os.ReadFile(c.Auth.TokenFile)
+	f, e := os.Open(c.Auth.TokenFile)
+	if e != nil {
+		return "", e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, 4099))
 	if e != nil {
 		return "", e
 	}
 	s := strings.TrimSpace(string(b))
-	if len(s) < 32 || len(s) > 4096 || strings.ContainsAny(s, "\r\n") {
+	if len(b) > 4098 || len(s) < 32 || len(s) > 4096 || strings.ContainsAny(s, "\r\n") {
 		return "", fmt.Errorf("token file must contain one token of 32–4096 bytes")
 	}
 	return s, nil

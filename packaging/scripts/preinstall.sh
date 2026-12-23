@@ -27,8 +27,8 @@ if ! id -u filegate >/dev/null 2>&1; then
   useradd \
     --system \
     --gid filegate \
-    --home /var/lib/filegate \
-    --create-home \
+    --home /nonexistent \
+    --no-create-home \
     --shell "${NOLOGIN}" \
     --comment "Filegate service user" \
     filegate

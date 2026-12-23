@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/spf13/cobra"
 	"io"
+	"net"
 	"net/http"
 )
 
@@ -40,13 +41,19 @@ func NewRootCmd() *cobra.Command {
 		if e != nil {
 			return e
 		}
-		u := "http://" + c.Server.Listen + "/v1/system"
+		host, port, _ := net.SplitHostPort(c.Server.Listen)
+		if host == "" || host == "0.0.0.0" {
+			host = "127.0.0.1"
+		} else if host == "::" {
+			host = "::1"
+		}
+		u := "http://" + net.JoinHostPort(host, port) + "/v1/system"
 		req, e := http.NewRequestWithContext(cmd.Context(), "GET", u, nil)
 		if e != nil {
 			return e
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
-		client := &http.Client{Timeout: c.Server.HeaderTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: c.Server.HeaderTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		resp, e := client.Do(req)
 		if e != nil {
 			return e

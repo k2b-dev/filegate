@@ -21,9 +21,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
-ReadWritePaths=/var/lib/filegate /srv/filegate
-RuntimeDirectory=filegate
-RuntimeDirectoryMode=0750
+ReadWritePaths=/srv/filegate
 LimitNOFILE=1048576
 
 [Install]

@@ -1,7 +1,5 @@
-# Point Filegate server.public_url at this HTTPS origin.
-# Access logging is deliberately omitted: signed URLs are bearer capabilities.
+# Set server.public_url to the HTTPS origin. Keep access logs disabled.
+# The application backend connects privately to Filegate.
 {$FILEGATE_HOST} {
-    reverse_proxy filegate:8080 {
-        flush_interval -1
-    }
+    reverse_proxy /v1/direct/* filegate:8080
 }

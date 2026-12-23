@@ -252,6 +252,8 @@ func (f *Files) remove(p string, recursive, privateCleanup bool) error {
 	}
 	return d.Sync()
 }
+func (f *Files) SyncFile(file *os.File) error { return file.Sync() }
+
 func (f *Files) Sync(p string) error {
 	o, e := f.Open(p, os.O_RDONLY, 0)
 	if e != nil {
@@ -281,6 +283,15 @@ func (f *Files) Capacity() (string, uint64, uint64, error) {
 
 // AttachStage pins an existing, exclusively owned directory outside the exported tree.
 func (f *Files) AttachStage(dir string) error {
+	return f.stageDirectory(dir, true)
+}
+
+// CheckStage validates the layout without acquiring a running daemon's lock.
+func (f *Files) CheckStage(dir string) error {
+	return f.stageDirectory(dir, false)
+}
+
+func (f *Files) stageDirectory(dir string, attach bool) error {
 	stage, err := Open(dir)
 	if err != nil {
 		return err
@@ -309,8 +320,11 @@ func (f *Files) AttachStage(dir string) error {
 			return err
 		}
 	}
-	if a.Mnt_id != b.Mnt_id {
+	if a.Mask&unix.STATX_MNT_ID == 0 || b.Mask&unix.STATX_MNT_ID == 0 || a.Mnt_id != b.Mnt_id {
 		return domain.ErrCrossDevice
+	}
+	if !attach {
+		return nil
 	}
 	if err = unix.Flock(int(stage.root.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("staging_dir unavailable: %w", err)

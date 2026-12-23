@@ -7,7 +7,7 @@ services:
     volumes:
       - ./conf.yaml:/etc/filegate/conf.yaml:ro
       - ./token:/etc/filegate/token:ro
-      - ./data:/data
-      - ./state:/var/lib/filegate
-# Configure roots under /data, state_dir=/var/lib/filegate and listen=0.0.0.0:8080.
-# Prepare writable directories for container UID/GID 65532 before starting.
+      - ./volume:/volume
+# Listen on 0.0.0.0:8080 inside the container. Set root to /volume/data.
+# For writes set read_only to false and staging_dir to /volume/private.
+# Create private as 0700 owned by UID 65532. Export only data over NFS.

@@ -21,6 +21,7 @@ test "$(/usr/bin/fg version)" = "$expected_version"
 id filegate
 test -f /lib/systemd/system/filegate.service
 systemd-analyze verify /lib/systemd/system/filegate.service
+test ! -e /var/lib/filegate
 test ! -e /etc/filegate/token
 test ! -e /etc/systemd/system/multi-user.target.wants/filegate.service
 runuser -u filegate -- test -r /etc/filegate/conf.yaml
@@ -49,11 +50,15 @@ trap - EXIT
 
 printf '\n# Operator configuration\n' >> /etc/filegate/conf.yaml
 cp /etc/filegate/conf.yaml /tmp/expected-conf.yaml
+mkdir -p /var/lib/filegate
+chown root:filegate /srv/filegate/cloud
+chmod 2750 /srv/filegate/cloud
 touch /srv/filegate/cloud/operator-data /var/lib/filegate/operator-state
 case "$package" in
   *.deb) apt-get install -y -qq --reinstall "$package" ;;
   *.rpm) dnf reinstall -y "$package" ;;
 esac
+test "$(stat -c %U:%G:%a /srv/filegate/cloud)" = root:filegate:2750
 cmp /tmp/expected-conf.yaml /etc/filegate/conf.yaml
 runuser -u filegate -- filegate validate
 test "$(/usr/bin/fg version)" = "$expected_version"

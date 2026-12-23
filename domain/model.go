@@ -65,6 +65,7 @@ type Files interface {
 	Rename(string, string, bool) error
 	Remove(string, bool) error
 	Sync(string) error
+	SyncFile(*os.File) error
 	GetACL(*os.File, ACLScope) (ACL, error)
 	SetACL(*os.File, ACLScope, ACL) error
 	ClearDefaultACL(*os.File) error
