@@ -1,8 +1,8 @@
 # Filegate
 
-Filegate exposes ordinary Linux directories through a root-scoped HTTP API: one
-Go daemon, its CLI, and TypeScript and Go clients. Applications own users and
-authorization; Filegate owns roots, files, identities, versions and transfers.
+Filegate serves one Linux directory over HTTP with a Go daemon, a CLI and
+TypeScript and Go clients. Applications own users and authorization.
+Filegate reads the live filesystem and handles Unix rights and transfers.
 
 The global agent defaults still apply. This file adds the context needed when
 working on Filegate itself.
@@ -10,8 +10,8 @@ working on Filegate itself.
 ## Work as a Filegate maintainer
 
 Always read the `filegate-dev` skill. It holds the architecture, the layer
-owners and the invariants for identities, publication, ACLs, sessions and
-leases. Use the `filegate` skill instead when the task only integrates or
+owners and the invariants for Unix execution, publication, ACLs, signed links and
+resumable uploads. Use the `filegate` skill instead when the task only integrates or
 operates an existing Filegate installation.
 
 Before changing behavior:

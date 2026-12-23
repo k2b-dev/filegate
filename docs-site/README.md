@@ -1,6 +1,6 @@
 # Filegate documentation
 
-Fibel serves the current root API, TypeScript/Go guides and operations reference.
+Fibel serves the single-directory API, TypeScript/Go guides and operations reference.
 
 ```sh
 bun install --frozen-lockfile
