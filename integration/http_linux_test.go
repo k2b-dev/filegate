@@ -141,6 +141,29 @@ func TestGoResumeAndStream(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+	// Interrupt the next PATCH while its unconfirmed tail is on disk.
+	c, err := net.Dial("tcp", s.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fmt.Fprintf(c, "PATCH %s HTTP/1.1\r\nHost: local\r\nContent-Type: application/offset+octet-stream\r\nTus-Resumable: 1.0.0\r\nUpload-Offset: 3\r\nContent-Length: 3\r\n\r\nXX", u.URL)
+	item := filepath.Join(x.stage, "tus-"+u.ID, "data/item")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, e := os.Stat(item)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if st.Size() == 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("unconfirmed bytes did not reach staging")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.Close()
 	s.Close()
 	if e := restart(t, x, 1700000001); e != nil {
 		t.Fatal(e)
@@ -384,10 +407,25 @@ func TestHTTP2InterruptedPatch(t *testing.T) {
 	}
 }
 
-func TestOpenPatchTakeover(t *testing.T) {
+func TestOpenPatchTakeover(t *testing.T)              { testOpenPatch(t, false) }
+func TestExecutionOpenPatchSingleWorker(t *testing.T) { testOpenPatch(t, true) }
+func testOpenPatch(t *testing.T, execution bool) {
 	for _, abort := range []bool{false, true} {
-		x := setup(t)
+		var x *fixture
+		if execution {
+			x = executionFixture(t)
+			x.files.(interface{ ConfigureWorkers(int, time.Duration) }).ConfigureWorkers(1, time.Minute)
+		} else {
+			x = setup(t)
+		}
 		s := serve(t, x, true)
+		if execution {
+			var e error
+			s.c, e = s.c.WithExecution(sdk.ExecutionIdentity{UID: executionUID, GID: executionGID})
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
 		u, e := s.c.CreateUpload(ctx, "out", 6, sdk.WriteOptions{}, sdk.LeaseOptions{})
 		if e != nil {
 			t.Fatal(e)
@@ -508,5 +546,49 @@ func TestMaterializedPageReleasesSlot(t *testing.T) {
 	<-done
 	if !p.deadline || other.Code != 200 {
 		t.Fatal(p.deadline, other.Code)
+	}
+}
+
+func TestCopyAndDeleteShareCapacity(t *testing.T) {
+	x := setup(t)
+	put(t, x.r, "src", "content", domain.WriteOptions{})
+	block, release := make(chan struct{}), make(chan struct{})
+	x.r.Files = &directoryFiles{Files: x.files, beforeRename: func(_, target string) error {
+		if target == "copy" {
+			close(block)
+			<-release
+		}
+		return nil
+	}}
+	l := adapter.Defaults()
+	l.Mutations = 1
+	h, e := adapter.New(x.r, adapter.Options{Token: token, Limits: l})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := httptest.NewServer(h)
+	defer s.Close()
+	c, e := sdk.New(s.URL, token, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	done := make(chan error, 1)
+	go func() { _, e := c.Copy(ctx, "src", "copy", true); done <- e }()
+	select {
+	case <-block:
+	case e := <-done:
+		t.Fatalf("copy returned before publish: %v", e)
+	}
+	e = c.Remove(ctx, "src", true)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var failure *sdk.Error
+	if !errors.As(e, &failure) || failure.Status != 503 || failure.Code != "mutation_capacity" || failure.RetryAfter != time.Duration(l.RetryAfter)*time.Second {
+		t.Fatal(e)
+	}
+	if e = c.Remove(ctx, "src", true); e != nil {
+		t.Fatal(e)
 	}
 }

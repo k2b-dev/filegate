@@ -222,6 +222,13 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != g.Method && !(r.Method == "HEAD" && (tus || g.Method == "GET")) {
 		return failure{403, "operation_not_allowed"}
 	}
+	if tus {
+		receiver, err := h.root.Receiver(g.Actor)
+		if err != nil {
+			return err
+		}
+		return h.tus(w, r, receiver, g.UploadID)
+	}
 	release, err := h.admit(g.Method + " /v1/content")
 	if err != nil {
 		return err
@@ -237,13 +244,11 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 		return h.content(w, r, root, string(g.Path))
 	case "PUT":
 		return h.put(w, r, root, string(g.Path), g.Size, g.Options)
-	case "PATCH":
-		return h.tus(w, r, root, g.UploadID)
 	}
 	return domain.ErrInvalid
 }
 
-func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root *domain.Root, id string) error {
+func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root domain.UploadReceiver, id string) error {
 	u, err := root.Upload(id)
 	if err != nil {
 		return err

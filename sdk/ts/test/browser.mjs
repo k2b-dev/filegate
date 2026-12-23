@@ -80,8 +80,7 @@ try {
   const before = await run(upload.url, true);
   assert(before.some(([sent, confirmed]) => sent > confirmed));
   assert.equal((await files.upload(upload.id)).offset, 4);
-  await service.stop();
-  await service.start();
+  await service.crashDuringPatch(upload.id, upload.url);
   const lease = await files.renew(upload.id, { expiresIn: 1 });
   await new Promise((resolve) => setTimeout(resolve, Math.max(0, Date.parse(lease.expires) - Date.now() + 1)));
   let renewals = 0;

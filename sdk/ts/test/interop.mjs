@@ -1,12 +1,10 @@
 // Run with Node and a real Linux daemon. No Filegate SDK imports here.
-import { request } from "node:http";
-import { setTimeout as delay } from "node:timers/promises";
 import { Upload } from "tus-js-client";
 import { daemon } from "./daemon.mjs";
 import { writeFile, readFile, stat, unlink } from "node:fs/promises";
 import assert from "node:assert/strict";
 
-const { base, origin, token, start, stop, dispose } = await daemon("https://app.example");
+const { base, origin, token, crashDuringPatch, dispose } = await daemon("https://app.example");
 const target = base + "/tree/out";
 const file = Buffer.from("1234567890");
 async function backend(path, body, expected) {
@@ -52,30 +50,7 @@ try {
   assert.equal(discovery.headers.get("tus-version"), "1.0.0");
   assert.equal(options.headers.get("access-control-allow-origin"), "https://app.example");
   assert.deepEqual(await transfer(url, true), [0]);
-  // Kill the process only once unconfirmed bytes have reached the private inode.
-  const item = base + "/work/filegate-v8/tus-" + id + "/data/item";
-  const partial = request(url, {
-    method: "PATCH",
-    headers: {
-      "Tus-Resumable": "1.0.0",
-      "Upload-Offset": "4",
-      "Content-Type": "application/offset+octet-stream",
-      "Content-Length": "4",
-    },
-  });
-  const closed = new Promise((resolve) => partial.once("close", resolve));
-  partial.on("error", (e) => assert.equal(e.code, "ECONNRESET"));
-  try {
-    partial.write("XX");
-    for (let i = 0; i < 200 && (await stat(item)).size < 6; i++) await delay(25);
-    assert.equal((await stat(item)).size, 6);
-    await stop("SIGKILL");
-    await closed;
-  } finally {
-    partial.destroy();
-  }
-  await start();
-  assert.equal((await stat(item)).size, 4);
+  await crashDuringPatch(id, url);
   const renewed = await backend("/" + id + "/lease", {});
   assert.deepEqual(await transfer(renewed.url, false), [4, 8]);
   await assert.rejects(stat(target), { code: "ENOENT" });

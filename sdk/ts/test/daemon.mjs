@@ -1,7 +1,8 @@
+import { request } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, stat, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +33,32 @@ export async function daemon(browserOrigin) {
     }
     throw Error("Filegate failed to start");
   }
+  async function crashDuringPatch(id, url) {
+    // Kill the process only once unconfirmed bytes have reached the private inode.
+    const item = base + "/work/filegate-v8/tus-" + id + "/data/item";
+    const partial = request(url, {
+      method: "PATCH",
+      headers: {
+        "Tus-Resumable": "1.0.0",
+        "Upload-Offset": "4",
+        "Content-Type": "application/offset+octet-stream",
+        "Content-Length": "4",
+      },
+    });
+    const closed = new Promise((resolve) => partial.once("close", resolve));
+    partial.on("error", (e) => assert.equal(e.code, "ECONNRESET"));
+    try {
+      partial.write("XX");
+      for (let i = 0; i < 200 && (await stat(item)).size < 6; i++) await delay(25);
+      assert.equal((await stat(item)).size, 6);
+      await stop("SIGKILL");
+      await closed;
+    } finally {
+      partial.destroy();
+    }
+    await start();
+    assert.equal((await stat(item)).size, 4);
+  }
   async function stop(signal = "SIGTERM") {
     if (child && child.exitCode === null && !child.signalCode) {
       const exit = once(child, "exit");
@@ -59,6 +86,7 @@ export async function daemon(browserOrigin) {
     return {
       start,
       stop,
+      crashDuringPatch,
       base,
       token,
       origin,

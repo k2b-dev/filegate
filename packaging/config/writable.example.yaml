@@ -21,6 +21,10 @@ limits:
   uploads: 16
   downloads: 64
   scans: 4
+  mutations: 2
+  mutation_time: 1h
+  stream_entries: 1000000
+  takeover_timeout: 2s
   entries: 100000
   depth: 128
   page: 100

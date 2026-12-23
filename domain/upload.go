@@ -67,6 +67,28 @@ type incoming struct {
 	interrupt func() <-chan struct{}
 }
 
+// UploadReceiver is confined to private upload IDs. These requests only
+// compare the signed identity. Opening public paths and committing still
+// require a credentialed worker.
+type UploadReceiver interface {
+	Upload(string) (Upload, error)
+	InterruptReceive(context.Context, string, *int64) error
+	Append(context.Context, string, int64, int64, io.Reader) (Upload, error)
+}
+
+func (r *Root) Receiver(actor *ExecutionIdentity) (UploadReceiver, error) {
+	identity, err := NormalizeExecution(actor)
+	if err != nil {
+		return nil, err
+	}
+	view := *r.Service()
+	if identity != nil && !view.Config.Execution || view.Config.ReadOnly || view.uploads == nil {
+		return nil, ErrDisabled
+	}
+	view.execution = identity
+	return struct{ UploadReceiver }{&view}, nil
+}
+
 func (r *Root) Service() *Root {
 	if r.control != nil {
 		return r.control
