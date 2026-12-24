@@ -14,7 +14,7 @@ func TestPostremoveRemovesManagedFgCommandLink(t *testing.T) {
 		t.Fatalf("symlink fg: %v", err)
 	}
 
-	out, err := runPostremove(t, binDir)
+	out, err := runPostremove(t, binDir, "remove")
 	if err != nil {
 		t.Fatalf("postremove failed: %v\n%s", err, out)
 	}
@@ -31,7 +31,7 @@ func TestPostremoveKeepsUnmanagedFgLink(t *testing.T) {
 		t.Fatalf("symlink fg: %v", err)
 	}
 
-	out, err := runPostremove(t, binDir)
+	out, err := runPostremove(t, binDir, "remove")
 	if err != nil {
 		t.Fatalf("postremove failed: %v\n%s", err, out)
 	}
@@ -52,17 +52,19 @@ func TestPostremoveKeepsManagedFgCommandLinkOnUpgrade(t *testing.T) {
 		t.Fatalf("symlink fg: %v", err)
 	}
 
-	out, err := runPostremove(t, binDir, "upgrade")
-	if err != nil {
-		t.Fatalf("postremove failed: %v\n%s", err, out)
-	}
+	for _, action := range []string{"upgrade", "abort-upgrade", "failed-upgrade", "1"} {
+		out, err := runPostremove(t, binDir, action)
+		if err != nil {
+			t.Fatalf("postremove failed: %v\n%s", err, out)
+		}
 
-	target, err := os.Readlink(link)
-	if err != nil {
-		t.Fatalf("readlink %s: %v", link, err)
-	}
-	if target != "filegate" {
-		t.Fatalf("fg link target=%q, want managed link preserved on upgrade", target)
+		target, err := os.Readlink(link)
+		if err != nil {
+			t.Fatalf("readlink %s: %v", link, err)
+		}
+		if target != "filegate" {
+			t.Fatalf("fg link target=%q, want managed link preserved on upgrade", target)
+		}
 	}
 }
 

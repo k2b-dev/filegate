@@ -19,6 +19,16 @@ cp /etc/filegate/conf.yaml /tmp/conf-v7.yaml
 mkdir -p /var/lib/filegate /srv/filegate/cloud
 touch /var/lib/filegate/legacy-state /srv/filegate/cloud/legacy-data
 chmod 2750 /srv/filegate/cloud
+if [[ "$new" == *.deb ]]; then
+  # Simulate systemd reporting a running service in this disposable container.
+  mv /usr/bin/systemctl /usr/bin/systemctl.real
+  printf '#!/bin/sh\nexit 0\n' > /usr/bin/systemctl
+  chmod +x /usr/bin/systemctl
+  if dpkg --unpack "$new" >/tmp/rejected-upgrade 2>&1; then exit 1; fi
+  grep -q 'currently running' /tmp/rejected-upgrade
+  test "$(/usr/bin/fg version)" = "7.1.0"
+  mv /usr/bin/systemctl.real /usr/bin/systemctl
+fi
 case "$new" in
   *.deb) apt-get install -y -qq -o Dpkg::Options::=--force-confold "$new" ;;
   *.rpm) dnf install -y "$new" ;;
