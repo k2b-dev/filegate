@@ -564,10 +564,11 @@ func (e *executionFiles) Rename(a, b string, replace bool) error {
 func (e *executionFiles) publish(dir *os.File, item, target string, replace bool) error {
 	err := e.mutate(executionRequest{Op: "publish", Target: target, Replace: replace}, dir)
 	if err != nil {
-		if _, check := e.Files.Stat(item); check != nil {
+		_, check := e.Files.Stat(item)
+		if errors.Is(check, os.ErrNotExist) {
 			return fmt.Errorf("%w: %v", domain.ErrUncertain, err)
 		}
-		if errors.Is(err, domain.ErrUncertain) {
+		if check == nil && errors.Is(err, domain.ErrUncertain) {
 			return domain.ErrExecutionInterrupted
 		}
 		return err

@@ -410,3 +410,64 @@ func TestCommitPreparationFailureKeepsUpload(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+type failedRenameCheck struct {
+	domain.Files
+	published bool
+}
+
+func (f failedRenameCheck) Rename(a, b string, replace bool) error {
+	if !f.published {
+		return syscall.EMFILE
+	}
+	if err := f.Files.Rename(a, b, replace); err != nil {
+		return err
+	}
+	return domain.ErrUncertain
+}
+
+func (f failedRenameCheck) Stat(name string) (os.FileInfo, error) {
+	if strings.HasSuffix(name, "/data/item") {
+		return nil, syscall.EMFILE
+	}
+	return f.Files.Stat(name)
+}
+
+func TestCommitWhenRenameAndVerificationFail(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		t.Run(map[bool]string{false: "private", true: "published"}[published], func(t *testing.T) {
+			x := setup(t)
+			u := staged(t, x.r, "out")
+			x.r.Files = failedRenameCheck{x.files, published}
+			_, err := x.r.CommitUpload(u.ID)
+			want := error(syscall.EMFILE)
+			if published {
+				want = domain.ErrUncertain
+			}
+			if !errors.Is(err, want) {
+				t.Fatal(err)
+			}
+			x.r.Files = x.files
+			if got, e := x.r.Upload(u.ID); e != nil || got.Offset != u.Size || x.r.MaintenanceError() != "" {
+				t.Fatal(got, e, x.r.MaintenanceError())
+			}
+			if published {
+				assertKernelRights(t, x, "out", 0644, os.Getuid(), os.Getgid())
+				if _, err := x.r.CommitUpload(u.ID); !errors.Is(err, domain.ErrUncertain) {
+					t.Fatal(err)
+				}
+				if _, err := x.r.Upload(u.ID); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				assertKernelRights(t, x, "out", 0644, os.Getuid(), os.Getgid())
+				return
+			}
+			if err := os.Chmod(filepath.Join(x.stage, "tus-"+u.ID, "data/item"), 0000); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := x.r.CommitUpload(u.ID); err != nil || read(t, x.r, "out") != "abc" {
+				t.Fatal(err)
+			}
+		})
+	}
+}

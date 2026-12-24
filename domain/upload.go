@@ -651,7 +651,13 @@ func (r *Root) CommitUpload(id string) (Node, error) {
 		return Node{}, ErrConflict
 	}
 	name := dataName(id)
-	f, err := r.Files.Open(name, os.O_RDWR, 0)
+	f, err := r.Files.ReopenUpload(name)
+	if errors.Is(err, os.ErrNotExist) {
+		// A previous rename may have succeeded while verification was unavailable.
+		r.uploads.forget(p)
+		_ = r.Service().discard(id)
+		return Node{}, ErrUncertain
+	}
 	if err != nil {
 		return Node{}, err
 	}
@@ -679,9 +685,17 @@ func (r *Root) CommitUpload(id string) (Node, error) {
 			_ = r.Service().discard(id)
 			return Node{}, ErrUncertain
 		}
-		if check != nil || !os.SameFile(st, current) {
+		if check != nil {
+			// Keep the reservation until we can verify the private path.
+			// The open descriptor may already refer to the public file.
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return Node{}, ErrUncertain
+			}
+			return Node{}, err
+		}
+		if !os.SameFile(st, current) {
 			r.uploads.forget(p)
-			r.uploads.isolate(id, check)
+			r.uploads.isolate(id, ErrDamaged)
 			return Node{}, ErrUncertain
 		}
 		_, _, _, _, links := r.Files.Identity(current)
