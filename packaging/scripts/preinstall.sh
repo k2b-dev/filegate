@@ -16,8 +16,8 @@ Save permissions before running the package manager. Validate the new
 configuration before starting Filegate.
 EOF
     data=${FILEGATE_DATA_DIR:-/srv/filegate/cloud}
-    if [ -d "$data" ] && [ ! -L "$data" ]; then
-      stat -c 'Before rollback: uid=%u gid=%g mode=%a' -- "$data" >&2 || true
+    if [ -d "$data" ]; then
+      stat -L -c 'Before rollback: uid=%u gid=%g mode=%a' -- "$data" >&2 || true
     fi
     exit 1
   fi

@@ -8,7 +8,7 @@ case "$new" in
   *.deb)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq curl openssl "$old"
+    apt-get install -y -qq curl openssl acl "$old"
     ;;
   *.rpm) dnf install -y curl-minimal openssl diffutils "$old" ;;
   *) exit 2 ;;
@@ -21,6 +21,8 @@ touch /var/lib/filegate/legacy-state /srv/filegate/cloud/legacy-data
 chown 0:2000 /srv/filegate/cloud
 chmod 2770 /srv/filegate/cloud
 if [[ "$new" == *.deb ]]; then
+  setfacl -m u:21001:rwx /srv/filegate/cloud
+  getfacl --absolute-names --numeric /srv/filegate/cloud > /tmp/cloud.acl
   # Simulate systemd reporting a running service in this disposable container.
   mv /usr/bin/systemctl /usr/bin/systemctl.real
   printf '#!/bin/sh\nexit 0\n' > /usr/bin/systemctl
@@ -32,8 +34,8 @@ if [[ "$new" == *.deb ]]; then
   # dpkg invokes the installed 7.1.0 postinst on abort-upgrade. Verify
   # its side effect, then restore the fixture before the supported upgrade.
   test "$(stat -c '%U:%G %a' /srv/filegate/cloud)" = "filegate:filegate 2750"
-  chown 0:2000 /srv/filegate/cloud
-  chmod 2770 /srv/filegate/cloud
+  setfacl --restore=/tmp/cloud.acl
+  getfacl --absolute-names --numeric /srv/filegate/cloud | cmp /tmp/cloud.acl -
   mv /usr/bin/systemctl.real /usr/bin/systemctl
 fi
 case "$new" in
@@ -45,6 +47,9 @@ cmp /tmp/conf-v7.yaml /etc/filegate/conf.yaml
 test -f /var/lib/filegate/legacy-state
 test -f /srv/filegate/cloud/legacy-data
 test "$(stat -c '%u:%g %a' /srv/filegate/cloud)" = "0:2000 2770"
+if [[ "$new" == *.deb ]]; then
+  getfacl --absolute-names --numeric /srv/filegate/cloud | cmp /tmp/cloud.acl -
+fi
 if filegate validate >/tmp/validation 2>&1; then exit 1; fi
 grep -q 'require migration' /tmp/validation
 

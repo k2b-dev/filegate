@@ -9,29 +9,31 @@ import (
 )
 
 func TestPreinstallFailsWhenFilegateServiceIsActive(t *testing.T) {
-	out, err := runPreinstallWithSystemctl(t, "active")
-	if err == nil {
-		t.Fatalf("preinstall succeeded with active service; output=%s", out)
-	}
-	if !strings.Contains(out, "filegate.service is currently running") {
-		t.Fatalf("output=%q, want active-service warning", out)
-	}
-	if !strings.Contains(out, "old v7") || !strings.Contains(out, "Before rollback: uid=") || !strings.Contains(out, "mode=2770") {
-		t.Fatalf("missing Debian rollback warning or original permissions: %s", out)
-	}
-	if !strings.Contains(out, "systemctl stop filegate") {
-		t.Fatalf("output=%q, want stop instruction", out)
+	for _, link := range []bool{false, true} {
+		out, err := runPreinstallWithSystemctl(t, "active", link)
+		if err == nil {
+			t.Fatalf("preinstall succeeded with active service; output=%s", out)
+		}
+		if !strings.Contains(out, "filegate.service is currently running") {
+			t.Fatalf("output=%q, want active-service warning", out)
+		}
+		if !strings.Contains(out, "old v7") || !strings.Contains(out, "Before rollback: uid=") || !strings.Contains(out, "mode=2770") {
+			t.Fatalf("missing Debian rollback warning or original permissions: %s", out)
+		}
+		if !strings.Contains(out, "systemctl stop filegate") {
+			t.Fatalf("output=%q, want stop instruction", out)
+		}
 	}
 }
 
 func TestPreinstallSucceedsWhenFilegateServiceIsInactive(t *testing.T) {
-	out, err := runPreinstallWithSystemctl(t, "inactive")
+	out, err := runPreinstallWithSystemctl(t, "inactive", false)
 	if err != nil {
 		t.Fatalf("preinstall failed with inactive service: %v\n%s", err, out)
 	}
 }
 
-func runPreinstallWithSystemctl(t *testing.T, state string) (string, error) {
+func runPreinstallWithSystemctl(t *testing.T, state string, link bool) (string, error) {
 	t.Helper()
 
 	binDir := t.TempDir()
@@ -42,6 +44,13 @@ func runPreinstallWithSystemctl(t *testing.T, state string) (string, error) {
 	data := t.TempDir()
 	if err := os.Chmod(data, os.ModeSetgid|0770); err != nil {
 		t.Fatal(err)
+	}
+	if link {
+		path := filepath.Join(t.TempDir(), "cloud")
+		if err := os.Symlink(data, path); err != nil {
+			t.Fatal(err)
+		}
+		data = path
 	}
 	cmd := exec.Command("sh", "./preinstall.sh")
 	cmd.Env = append(os.Environ(), "FILEGATE_DATA_DIR="+data, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))

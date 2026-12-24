@@ -20,9 +20,11 @@ and ACL outside the export before attempting the upgrade. For example, as
 root with the ACL utilities installed, save a copy in a protected directory.
 
 ```sh
-getfacl --absolute-names --numeric /srv/filegate/cloud > /root/filegate-cloud.acl
+cloud=$(realpath -e /srv/filegate/cloud) &&
+  getfacl --absolute-names --numeric "$cloud" > /root/filegate-cloud.acl
 ```
 
+The v7 script follows symlinks, so save the ACL of the resolved directory.
 If dpkg rejects the upgrade, stop writes and compare the directory with
 the saved ACL. After confirming the path still identifies the same directory,
 use `setfacl --restore=/root/filegate-cloud.acl` to restore changed permissions.
