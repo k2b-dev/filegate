@@ -1,8 +1,13 @@
 # TypeScript client
 
-For this development branch, build `sdk/ts` with `npm ci` and `npm run build`.
-Use the resulting local package in your application. Only the trusted backend
-imports the authenticated client.
+Install the client for Filegate v8.
+
+```sh
+npm install @k2b/filegate@8.0.0
+```
+
+Import the authenticated client only in your trusted backend. Use
+`@k2b/filegate/browser` for transfers with signed links in the browser.
 
 ```ts
 import { Filegate, entryPath } from "@k2b/filegate";

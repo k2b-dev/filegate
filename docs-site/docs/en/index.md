@@ -11,7 +11,7 @@ Filegate lets a trusted backend browse and manage a Linux directory. Each reques
 reads the filesystem. Changes made by another process or through an NFS export
 appear as soon as the local filesystem sees them.
 
-These pages describe the **v8 development branch**. [Moving from v7](/docs/en/upgrade)
+These pages cover **Filegate v8**. [Moving from v7](/docs/en/upgrade)
 requires a new configuration and matching clients.
 
 - [Start a read-only daemon](/docs/en/getting-started) and [list files](/docs/en/browsing).
