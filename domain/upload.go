@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 )
 
 var (
+	errTree           = errors.New("staged upload belongs to another tree")
 	ErrUploadCapacity = errors.New("upload capacity exhausted")
 	ErrOffset         = errors.New("upload offset mismatch")
 	ErrBusy           = errors.New("upload busy")
@@ -121,6 +123,25 @@ func (r *Root) UploadMax() int64 {
 		return r.MaxBytes
 	}
 	return min(r.MaxBytes, r.uploads.Bytes)
+}
+
+// Do not log paths or raw errors from stored records.
+func (u *uploads) isolate(id string, err error) {
+	u.mu.Lock()
+	u.isolated++
+	u.mu.Unlock()
+	reason := "private storage error"
+	switch {
+	case errors.Is(err, errTree):
+		reason = "tree mismatch"
+	case errors.Is(err, ErrInvalid), errors.Is(err, ErrDamaged):
+		reason = "invalid upload record or data"
+	case errors.Is(err, os.ErrNotExist):
+		reason = "missing private data"
+	case errors.Is(err, os.ErrPermission):
+		reason = "permission denied"
+	}
+	slog.Warn("isolated staged upload", "id", id, "reason", reason)
 }
 
 func (r *Root) MaintenanceError() string {
@@ -256,7 +277,7 @@ func (r *Root) Start(limits UploadLimits, now func() time.Time) error {
 			}
 			if r.uploads != nil {
 				if err := r.restoreUpload(id); err != nil {
-					r.uploads.isolated++
+					r.uploads.isolate(id, err)
 				}
 			}
 		}
@@ -287,7 +308,7 @@ func (r *Root) restoreUpload(id string) error {
 		return err
 	}
 	if bind != rec.Tree {
-		return fmt.Errorf("staged upload belongs to another tree")
+		return errTree
 	}
 	if _, err = r.WriteTarget(string(rec.Path), rec.Options); err != nil {
 		return err
@@ -349,6 +370,7 @@ func (u *uploads) forget(p *pending) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	delete(u.active, p.ID)
+	delete(u.cleanup, p.ID)
 	u.reserved -= p.Size
 	p.removed = true
 }
@@ -394,9 +416,8 @@ func (r *Root) CreateUpload(path string, size int64, o WriteOptions) (Upload, er
 	rec := record{Upload: Upload{ID: newID(), Size: size, Expires: u.now().Add(u.Lifetime).UTC()}, Tree: bind, Path: []byte(path), Identity: r.Execution(), Options: o}
 	p, err := u.reserve(rec, false)
 	if errors.Is(err, ErrUploadCapacity) {
-		if err = r.Service().Cleanup(); err != nil {
-			return Upload{}, err
-		}
+		// Failures on unrelated IDs belong to maintenance. Always recheck capacity.
+		_ = r.Service().Cleanup()
 		p, err = u.reserve(rec, false)
 	}
 	if err != nil {
@@ -413,7 +434,7 @@ func (r *Root) CreateUpload(path string, size int64, o WriteOptions) (Upload, er
 	defer func() {
 		if !done {
 			u.forget(p)
-			removeUpload(fs, dir)
+			_ = r.Service().discard(rec.ID)
 		}
 	}()
 	if err = fs.Mkdir(dir+"/data", 0700); err != nil {
@@ -498,7 +519,7 @@ func (r *Root) Upload(id string) (Upload, error) {
 			return Upload{}, os.ErrPermission
 		}
 		if !in.confirmed.Expires.After(r.uploads.now()) {
-			return Upload{}, os.ErrNotExist
+			return Upload{}, ErrBusy
 		}
 		return in.confirmed, nil
 	}
@@ -648,9 +669,26 @@ func (r *Root) CommitUpload(id string) (Node, error) {
 	n, err := r.publish(name, string(p.Path), f, p.Options)
 	if err != nil {
 		current, check := r.Files.Stat(name)
-		if errors.Is(err, ErrUncertain) || check != nil || !os.SameFile(st, current) {
+		if errors.Is(check, os.ErrNotExist) {
 			r.uploads.forget(p)
+			_ = r.Service().discard(id)
 			return Node{}, ErrUncertain
+		}
+		if check != nil || !os.SameFile(st, current) {
+			r.uploads.forget(p)
+			r.uploads.isolate(id, check)
+			return Node{}, ErrUncertain
+		}
+		_, _, _, _, links := r.Files.Identity(current)
+		if links != 1 {
+			r.uploads.forget(p)
+			r.uploads.isolate(id, ErrDamaged)
+			return Node{}, ErrUncertain
+		}
+		// The worker has exited or replied. The original, singly linked inode
+		// still in staging proves that this attempt did not publish it.
+		if errors.Is(err, ErrUncertain) {
+			err = ErrBusy
 		}
 		// A failed rename may have followed chmod/chown. Keep retries accessible.
 		if e := f.Chmod(0600); e != nil {
@@ -720,6 +758,10 @@ func (r *Root) Cleanup() error {
 		}
 		if !p.removed && !p.Expires.After(r.uploads.now()) {
 			if err := removeUpload(r.Files, uploadDir(p.ID)); err != nil {
+				// Keep its reservation until cleanup succeeds. Active IDs retry here.
+				u.mu.Lock()
+				u.cleanup[p.ID] = false
+				u.mu.Unlock()
 				result = err
 			} else {
 				u.forget(p)

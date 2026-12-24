@@ -324,3 +324,67 @@ func TestUploadDurableOffsetAndAbortRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitWorkerLostBeforeRenameKeepsUpload(t *testing.T) {
+	x := setup(t)
+	u := staged(t, x.r, "out")
+	x.r.Files = &directoryFiles{Files: x.files, beforeRename: func(_, target string) error {
+		if target == "out" {
+			return domain.ErrUncertain
+		}
+		return nil
+	}}
+	if _, err := x.r.CommitUpload(u.ID); !errors.Is(err, domain.ErrBusy) {
+		t.Fatal(err)
+	}
+	if current, err := x.r.Upload(u.ID); err != nil || current.Offset != u.Size {
+		t.Fatal(current, err)
+	}
+	if _, err := x.r.Stat("out"); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	x.r.Files = x.files
+	if _, err := x.r.CommitUpload(u.ID); err != nil || read(t, x.r, "out") != "abc" {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupFailureDoesNotMaskCapacity(t *testing.T) {
+	x := setup(t)
+	now := time.Unix(1700000000, 0)
+	if e := x.r.Start(domain.UploadLimits{Count: 2, Bytes: 6, Lifetime: time.Hour}, func() time.Time { return now }); e != nil {
+		t.Fatal(e)
+	}
+	bad := staged(t, x.r, "old")
+	staged(t, x.r, "healthy")
+	foreign := filepath.Join(x.stage, "tus-"+bad.ID, "foreign")
+	if e := os.WriteFile(foreign, []byte("preserve"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	now = now.Add(2 * time.Hour)
+	if _, e := x.r.CreateUpload("new", 1, domain.WriteOptions{}); e != nil || x.r.MaintenanceError() == "" {
+		t.Fatal(e)
+	}
+	if _, e := x.r.CreateUpload("other", 1, domain.WriteOptions{}); !errors.Is(e, domain.ErrUploadCapacity) {
+		t.Fatal(e)
+	}
+	if data, e := os.ReadFile(foreign); e != nil || string(data) != "preserve" {
+		t.Fatal(e)
+	}
+}
+
+func TestFailedCreationIsCleanedUp(t *testing.T) {
+	x := setup(t)
+	f := &recoverFiles{Files: x.files, failSync: true, failRemove: "/record"}
+	x.r.Files = f
+	if _, e := x.r.CreateUpload("new", 1, domain.WriteOptions{}); e == nil || x.r.MaintenanceError() == "" {
+		t.Fatal(e)
+	}
+	f.failRemove = ""
+	if err := x.r.Cleanup(); err != nil || x.r.MaintenanceError() != "" {
+		t.Fatal(err)
+	}
+	if matches, e := filepath.Glob(filepath.Join(x.stage, "tus-*")); e != nil || len(matches) != 0 {
+		t.Fatal(matches, e)
+	}
+}
