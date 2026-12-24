@@ -93,7 +93,7 @@ func (f *Files) parent(p string) (*os.File, string, error) {
 		unix.Close(fd)
 		return nil, "", os.ErrInvalid
 	}
-	d := os.NewFile(uintptr(fd), path.Dir(p))
+	d := os.NewFile(uintptr(fd), "parent")
 	if want, ok := f.expected[path.Dir(p)]; ok {
 		got, e := directoryIdentity(d)
 		if e != nil || got != want {
@@ -119,7 +119,13 @@ func (f *Files) Open(p string, flag int, mode os.FileMode) (*os.File, error) {
 	if e != nil {
 		return nil, e
 	}
-	o := os.NewFile(uintptr(fd), p)
+	// The kernel has already resolved the entry. Keep user paths out of
+	// descriptor names and any PathErrors produced by later operations.
+	label := "entry"
+	if privatePath(p) {
+		label = privateDescriptor
+	}
+	o := os.NewFile(uintptr(fd), label)
 	st, e := o.Stat()
 	if e != nil || (flag&unix.O_PATH == 0 && !st.Mode().IsRegular() && !st.IsDir()) {
 		o.Close()
@@ -141,7 +147,7 @@ func (f *Files) Open(p string, flag int, mode os.FileMode) (*os.File, error) {
 		if e != nil {
 			return nil, e
 		}
-		return os.NewFile(uintptr(fd), p), nil
+		return os.NewFile(uintptr(fd), label), nil
 	}
 	return o, nil
 }
@@ -208,7 +214,7 @@ func (f *Files) Rename(a, b string, replace bool) error {
 	if f.searchOnly {
 		return nil
 	}
-	if e = errors.Join(f.syncParent(bd), f.syncParent(ad)); e != nil {
+	if e = errors.Join(f.syncParent(bd, b), f.syncParent(ad, a)); e != nil {
 		return fmt.Errorf("%w: %v", domain.ErrUncertain, e)
 	}
 	return nil
@@ -264,7 +270,7 @@ func (f *Files) remove(p string, parent, entry *inodeID) error {
 	if f.searchOnly {
 		return nil
 	}
-	if e = f.syncParent(d); e != nil {
+	if e = f.syncParent(d, p); e != nil {
 		return fmt.Errorf("%w: %v", domain.ErrUncertain, e)
 	}
 	return nil
@@ -404,15 +410,13 @@ func (f *Files) flush() error {
 	return result
 }
 
-func (f *Files) syncParent(d *os.File) error {
+func (f *Files) syncParent(d *os.File, child string) error {
 	if f.dirty == nil {
 		return d.Sync()
 	}
-	key := strings.Count(d.Name(), "/") + 1
-	if d.Name() == "." {
-		key = 0
-	}
-	if privatePath(d.Name()) {
+	// Child paths are root-relative, so each slash adds one parent level.
+	key := strings.Count(child, "/")
+	if privatePath(child) {
 		key = -1
 	}
 	var err error
@@ -429,6 +433,6 @@ func (f *Files) syncParent(d *os.File) error {
 	if e != nil {
 		return errors.Join(err, d.Sync())
 	}
-	f.dirty[key] = os.NewFile(uintptr(fd), d.Name())
+	f.dirty[key] = os.NewFile(uintptr(fd), "pending-sync")
 	return err
 }

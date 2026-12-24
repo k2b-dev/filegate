@@ -833,3 +833,20 @@ func TestExecutionInterruptDuringMutation(t *testing.T) {
 		})
 	}
 }
+
+func TestTusOverridePreservesRequestMethod(t *testing.T) {
+	x := setup(t)
+	s := serve(t, x, true)
+	u, err := s.c.CreateUpload(ctx, "out", 1, sdk.WriteOptions{}, sdk.LeaseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", u.URL, nil)
+	r.Header.Set("X-HTTP-Method-Override", "HEAD")
+	r.Header.Set("Tus-Resumable", "1.0.0")
+	w := httptest.NewRecorder()
+	s.Config.Handler.ServeHTTP(w, r)
+	if w.Code != 200 || w.Header().Get("Upload-Offset") != "0" || r.Method != "POST" {
+		t.Fatal(w.Code, r.Method, w.Body.String())
+	}
+}

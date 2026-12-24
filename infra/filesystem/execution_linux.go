@@ -329,8 +329,10 @@ func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply
 	return reply, output, nil
 }
 
+const privateDescriptor = "staging-entry"
+
 func privatePath(p string) bool   { return p == ".filegate" || strings.HasPrefix(p, ".filegate/") }
-func privateFile(f *os.File) bool { return privatePath(f.Name()) }
+func privateFile(f *os.File) bool { return f.Name() == privateDescriptor }
 func (e *executionFiles) Open(p string, flags int, mode os.FileMode) (*os.File, error) {
 	if privatePath(p) {
 		return e.Files.Open(p, flags, mode)
@@ -342,15 +344,8 @@ func (e *executionFiles) Open(p string, flags int, mode os.FileMode) (*os.File, 
 	if f == nil {
 		return nil, io.ErrUnexpectedEOF
 	}
-	// Keep the public path on the descriptor for metadata dispatch.
-	// Transfer ownership without two os.File finalizers referring to the same fd.
-	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	f.Close()
-	if err != nil {
-		return nil, err
-	}
-	unix.CloseOnExec(fd)
-	return os.NewFile(uintptr(fd), p), nil
+	// The received descriptor already has close-on-exec and a public label.
+	return f, nil
 }
 
 func (e *executionFiles) MetadataOpen(p string) (*os.File, error) {
@@ -376,7 +371,7 @@ func (e *executionFiles) MetadataOpen(p string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(fd), p), nil
+	return os.NewFile(uintptr(fd), "metadata"), nil
 }
 
 func (e *executionFiles) StatChild(dir *os.File, name string) (os.FileInfo, error) {
@@ -410,16 +405,13 @@ func (e *executionFiles) BatchDirectorySync() (domain.Files, func() error) {
 // Keep the actual parents open for fsync. The worker must independently
 // resolve them with the actor's credentials and match the pinned identities.
 func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
-	var dirs []*os.File
-	defer func() {
-		for _, d := range dirs {
-			d.Close()
-		}
-	}()
-	for _, v := range []struct {
+	parents := []struct {
 		path string
 		id   **inodeID
-	}{{q.Path, &q.SourceParent}, {q.Target, &q.TargetParent}} {
+		dir  *os.File
+	}{{path: q.Path, id: &q.SourceParent}, {path: q.Target, id: &q.TargetParent}}
+	for i := range parents {
+		v := &parents[i]
 		if v.path == "" {
 			continue
 		}
@@ -428,7 +420,8 @@ func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
 		if err != nil {
 			return err
 		}
-		dirs = append(dirs, d)
+		defer d.Close()
+		v.dir = d
 		id, err := directoryIdentity(d)
 		if err != nil {
 			return err
@@ -445,8 +438,8 @@ func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
 	if private != nil && private.Sync() != nil {
 		result = domain.ErrUncertain
 	}
-	for _, d := range dirs {
-		if err := e.syncParent(d); err != nil {
+	for _, v := range parents {
+		if v.dir != nil && e.syncParent(v.dir, v.path) != nil {
 			result = domain.ErrUncertain
 		}
 	}

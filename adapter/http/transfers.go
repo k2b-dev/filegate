@@ -192,34 +192,37 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	tus := g.Method == "PATCH"
+	// The override applies only to tus dispatch. Keep the original request
+	// method for middleware and diagnostics.
+	method := r.Method
 	if values := r.Header.Values("X-HTTP-Method-Override"); len(values) > 0 {
 		if !tus || len(values) != 1 {
 			return domain.ErrInvalid
 		}
-		r.Method = values[0]
+		method = values[0]
 	}
 	if tus {
 		if !h.opts.Tus || h.root.Config.ReadOnly {
 			return domain.ErrDisabled
 		}
 		versionOK := len(r.Header.Values("Tus-Resumable")) == 1 && r.Header.Get("Tus-Resumable") == "1.0.0"
-		if r.Method == "OPTIONS" || !versionOK {
+		if method == "OPTIONS" || !versionOK {
 			w.Header().Set("Tus-Version", "1.0.0")
 			w.Header().Set("Tus-Extension", "expiration")
 			w.Header().Set("Tus-Max-Size", strconv.FormatInt(h.root.UploadMax(), 10))
 		}
-		if r.Method != "OPTIONS" {
+		if method != "OPTIONS" {
 			w.Header().Set("Tus-Resumable", "1.0.0")
 			if !versionOK {
 				return failure{412, "unsupported_version"}
 			}
 		}
 	}
-	if r.Method == "OPTIONS" {
+	if method == "OPTIONS" {
 		w.WriteHeader(204)
 		return nil
 	}
-	if r.Method != g.Method && !(r.Method == "HEAD" && (tus || g.Method == "GET")) {
+	if method != g.Method && !(method == "HEAD" && (tus || g.Method == "GET")) {
 		return failure{403, "operation_not_allowed"}
 	}
 	if tus {
@@ -227,7 +230,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		return h.tus(w, r, receiver, g.UploadID)
+		return h.tus(w, r, receiver, g.UploadID, method)
 	}
 	release, err := h.admit(g.Method+" /v1/content", r)
 	if err != nil {
@@ -248,14 +251,14 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 	return domain.ErrInvalid
 }
 
-func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root domain.UploadReceiver, id string) error {
+func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root domain.UploadReceiver, id, method string) error {
 	u, err := root.Upload(id)
 	if err != nil {
 		return err
 	}
 	expires := func(t time.Time) { w.Header().Set("Upload-Expires", t.UTC().Format(http.TimeFormat)) }
 	expires(u.Expires)
-	if r.Method == "HEAD" {
+	if method == "HEAD" {
 		w.Header().Set("Upload-Length", strconv.FormatInt(u.Size, 10))
 		w.Header().Set("Upload-Offset", strconv.FormatInt(u.Offset, 10))
 		w.WriteHeader(200)

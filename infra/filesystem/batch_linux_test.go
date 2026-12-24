@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -31,5 +32,43 @@ func TestDirectoryBatchRetainsOneDescriptorPerDepth(t *testing.T) {
 	}
 	if _, err = os.Stat(root.root.Name()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDescriptorLabelsDoNotExposePaths(t *testing.T) {
+	f, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	stage := t.TempDir()
+	if err = os.Chmod(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.AttachStage(stage); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Mkdir("sensitive", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"sensitive/staging-entry", ".filegate/sensitive"} {
+		parent, _, err := f.parent(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent.Close()
+		if strings.Contains(parent.Name(), "sensitive") {
+			t.Fatal("parent path exposed")
+		}
+		for _, flags := range []int{os.O_CREATE | os.O_RDWR, os.O_RDONLY} {
+			file, err := f.Open(name, flags, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.Close()
+			if strings.Contains(file.Name(), "sensitive") || privateFile(file) != privatePath(name) {
+				t.Fatal("incorrect descriptor label", file.Name())
+			}
+		}
 	}
 }
