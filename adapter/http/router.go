@@ -221,6 +221,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 		}
 		f := classify(err)
+		if context.Cause(r.Context()) == http.ErrServerClosed && (f.code == 408 || f.code == 423 || f.name == "execution_interrupted") {
+			f = classify(context.Canceled)
+		}
 		if f.code == 500 {
 			route := "backend"
 			if direct {
@@ -278,7 +281,11 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	// Once admitted, publication can finish even if the caller loses its
 	// connection. This also keeps an identity worker alive through rename.
-	if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/uploads/") && strings.HasSuffix(r.URL.Path, "/commit") {
+	commit := r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/uploads/") && strings.HasSuffix(r.URL.Path, "/commit")
+	route := r.Method + " " + r.URL.Path
+	if commit || route == "POST /v1/move" || route == "POST /v1/directories" ||
+		route == "PATCH /v1/ownership" || route == "PUT /v1/acl" || route == "DELETE /v1/acl" ||
+		route == "DELETE /v1/entries" && r.URL.Query().Get("recursive") != "true" {
 		ctx = context.WithoutCancel(ctx)
 	}
 	root, close, err := h.root.WithExecution(ctx, actor)

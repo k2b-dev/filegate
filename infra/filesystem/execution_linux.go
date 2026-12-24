@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"runtime"
 	"strconv"
@@ -576,6 +577,9 @@ func RunExecutionWorker() (bool, error) {
 	if os.Geteuid() != 0 {
 		return true, os.ErrPermission
 	}
+	// The parent coordinates shutdown, including terminal process-group signals.
+	// Socket closure and the parent-death SIGKILL still terminate this worker.
+	signal.Ignore(syscall.SIGTERM, syscall.SIGINT)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {

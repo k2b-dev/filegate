@@ -54,6 +54,10 @@ func (b *progressReader) Read(p []byte) (int, error) {
 	b.remaining -= int64(n)
 	if err == io.EOF {
 		b.remaining = 0
+	} else if err != nil && classify(err).code == 500 {
+		// Framing and connection errors originate in the request body.
+		// Never apply this mapping to a failed file write.
+		return n, domain.ErrInvalid
 	}
 	return n, err
 }
@@ -74,12 +78,30 @@ func (h *Handler) body(w http.ResponseWriter, r *http.Request) (*progressReader,
 
 type progressWriter struct {
 	http.ResponseWriter
+	ctx        context.Context
+	mu         sync.Mutex
 	controller *http.ResponseController
 	idle       time.Duration
 }
 
-func (w progressWriter) Write(p []byte) (int, error) {
+func newProgressWriter(ctx context.Context, w http.ResponseWriter, idle time.Duration) (*progressWriter, func()) {
+	out := &progressWriter{ResponseWriter: w, ctx: ctx, controller: http.NewResponseController(w), idle: idle}
+	return out, onCancel(ctx, func() {
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		_ = out.controller.SetWriteDeadline(time.Now())
+	})
+}
+
+func (w *progressWriter) Write(p []byte) (int, error) {
+	// Serialize deadline changes, never the potentially blocking write.
+	w.mu.Lock()
+	if err := w.ctx.Err(); err != nil {
+		w.mu.Unlock()
+		return 0, err
+	}
 	_ = w.controller.SetWriteDeadline(time.Now().Add(w.idle))
+	w.mu.Unlock()
 	return w.ResponseWriter.Write(p)
 }
 
@@ -97,9 +119,9 @@ func (h *Handler) content(w http.ResponseWriter, r *http.Request, root *domain.R
 	name := strings.ToValidUTF8(path.Base(p), "�")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	c := http.NewResponseController(w)
-	defer onCancel(r.Context(), func() { _ = c.SetWriteDeadline(time.Now()) })()
-	http.ServeContent(progressWriter{w, c, h.opts.Limits.TransferIdle}, r, name, st.ModTime(), f)
+	out, stop := newProgressWriter(r.Context(), w, h.opts.Limits.TransferIdle)
+	defer stop()
+	http.ServeContent(out, r, name, st.ModTime(), f)
 	return nil
 }
 

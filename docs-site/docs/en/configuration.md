@@ -47,6 +47,7 @@ server:
   header_timeout: 10s
   idle_timeout: 90s
   shutdown_timeout: 1m
+  shutdown_cleanup: 0s
   header_bytes: 65536
 execution: false
 workers: 32
@@ -84,10 +85,16 @@ tus:
 ## Tune limits
 
 - Durations use Go units such as `30s` or `5m`. Byte counts are integers.
-  Limits must be positive. The default listener accepts local connections only.
+  Capacity limits must be positive. The default listener accepts local connections only.
 - `header_timeout` and `header_bytes` govern request headers. `idle_timeout`
   covers idle keep-alive connections. `transfer_idle` applies to stalled reads
-  and writes. `shutdown_timeout` bounds graceful shutdown.
+  and writes. On SIGTERM or SIGINT the daemon stops accepting connections.
+  `shutdown_timeout` sets the total time for active requests and cleanup.
+  `shutdown_cleanup` reserves the last part of that time for cancellation,
+  directory syncs and partial responses. Zero (the default) reserves 20%.
+  An explicit duration must be positive and shorter than `shutdown_timeout`.
+  At the total deadline the daemon closes remaining connections. Check the
+  affected paths before retrying an operation with a missing response.
 - `json_bytes` limits each control request. `file_bytes` limits each upload or
   copied file. `copy_bytes` limits total bytes across a copy.
 - `uploads`, `downloads` and `scans` limit concurrent transfers and sorted listings.

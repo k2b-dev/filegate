@@ -67,7 +67,10 @@ Control errors contain `error` and `message`, with `completed` for partial
 recursive operations. Search can return HTTP 200 with an `incomplete` page.
 An `outcome_unknown` error means a mutation may already have taken effect.
 Inspect the destination, source and permissions before deciding how to proceed.
-HEAD has no body. A stream can fail after headers have
+A 503 with `execution_interrupted` means the worker stopped before the
+operation could take effect. A 503 with `interrupted` can occur during shutdown.
+For either code, check `completed` and reconcile partial operations before retrying.
+Malformed request bodies return 400. HEAD has no body. A stream can fail after headers have
 been sent. An invalid range returns 416.
 
 | Status | Action |

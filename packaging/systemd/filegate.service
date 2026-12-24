@@ -11,6 +11,7 @@ Group=filegate
 ExecStart=/usr/bin/filegate serve --config /etc/filegate/conf.yaml
 Restart=on-failure
 RestartSec=2s
+KillMode=mixed
 TimeoutStopSec=75s
 UMask=0027
 NoNewPrivileges=true

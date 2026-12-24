@@ -413,3 +413,15 @@ func TestExecutionLostWorkerBeforeRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExecutionWorkerSurvivesGroupStop(t *testing.T) {
+	_, e := executionFixture(t)
+	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		if err := e.cmd.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Stat("."); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

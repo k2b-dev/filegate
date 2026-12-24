@@ -77,6 +77,8 @@ func TestConfigExamples(t *testing.T) {
 		minimal + "---\n{}",
 		minimal + "server: {listen: 'localhost:999999'}",
 		minimal + "server: {public_url: 'https://example.org/path'}",
+		minimal + "server: {shutdown_cleanup: -1s}",
+		minimal + "server: {shutdown_timeout: 2s, shutdown_cleanup: 2s}",
 		minimal + "limits: {page: 5000}",
 		minimal + "limits: {mutations: 0}",
 		minimal + "limits: {stream_entries: 0}",

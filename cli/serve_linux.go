@@ -75,7 +75,9 @@ func serve(parent context.Context, c Config) error {
 	}
 	ctx, stop := signal.NotifyContext(parent, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	srv.BaseContext = func(net.Listener) context.Context { return ctx }
+	requests, interrupt := context.WithCancelCause(context.WithoutCancel(parent))
+	defer interrupt(http.ErrServerClosed)
+	srv.BaseContext = func(net.Listener) context.Context { return requests }
 	var tick <-chan time.Time
 	if c.Tus.Enabled {
 		t := time.NewTicker(c.Tus.Cleanup)
@@ -96,13 +98,29 @@ func serve(parent context.Context, c Config) error {
 			}
 			return e
 		case <-ctx.Done():
-			shutdown, cancel := context.WithTimeout(context.Background(), c.Server.Shutdown)
-			defer cancel()
-			if err := srv.Shutdown(shutdown); err != nil {
-				srv.Close()
-				return err
-			}
-			return nil
+			return shutdown(srv, interrupt, c.Server.Shutdown, c.Server.ShutdownCleanup)
 		}
 	}
+}
+
+// Stop admission first. Reserve the tail of the same deadline for handlers
+// to flush mutations, close workers and report any partial result.
+func shutdown(srv *http.Server, interrupt context.CancelCauseFunc, total, cleanup time.Duration) error {
+	if cleanup == 0 {
+		cleanup = total / 5
+	}
+	end := time.Now().Add(total)
+	drain, cancel := context.WithDeadline(context.Background(), end.Add(-cleanup))
+	defer cancel()
+	if err := srv.Shutdown(drain); !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	interrupt(http.ErrServerClosed)
+	final, stop := context.WithDeadline(context.Background(), end)
+	defer stop()
+	if err := srv.Shutdown(final); err != nil {
+		_ = srv.Close()
+		return err
+	}
+	return nil
 }

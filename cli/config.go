@@ -19,13 +19,14 @@ import (
 
 type Config struct {
 	Server struct {
-		Listen         string        `yaml:"listen"`
-		PublicURL      string        `yaml:"public_url"`
-		AllowedOrigins []string      `yaml:"allowed_origins"`
-		HeaderTimeout  time.Duration `yaml:"header_timeout"`
-		IdleTimeout    time.Duration `yaml:"idle_timeout"`
-		Shutdown       time.Duration `yaml:"shutdown_timeout"`
-		HeaderBytes    int           `yaml:"header_bytes"`
+		Listen          string        `yaml:"listen"`
+		PublicURL       string        `yaml:"public_url"`
+		AllowedOrigins  []string      `yaml:"allowed_origins"`
+		HeaderTimeout   time.Duration `yaml:"header_timeout"`
+		IdleTimeout     time.Duration `yaml:"idle_timeout"`
+		Shutdown        time.Duration `yaml:"shutdown_timeout"`
+		ShutdownCleanup time.Duration `yaml:"shutdown_cleanup"`
+		HeaderBytes     int           `yaml:"header_bytes"`
 	} `yaml:"server"`
 	Root          string        `yaml:"root"`
 	Staging       string        `yaml:"staging_dir"`
@@ -145,6 +146,9 @@ func (c *Config) validate() error {
 	}
 	if overlap(c.Root, token) || (!c.ReadOnly && overlap(c.Staging, token)) {
 		return fmt.Errorf("token must be outside data and staging directories")
+	}
+	if c.Server.ShutdownCleanup < 0 || c.Server.ShutdownCleanup >= c.Server.Shutdown {
+		return fmt.Errorf("shutdown_cleanup must be nonnegative and shorter than shutdown_timeout")
 	}
 	l := c.Limits
 	if l.MaxPage < l.Page || l.Lease < time.Second || l.Lease > l.MaxLease || l.MaxLease%time.Second != 0 || l.Lease%time.Second != 0 {

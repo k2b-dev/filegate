@@ -2,7 +2,7 @@ import { request } from "node:http";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, writeFile, stat, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, stat, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +59,46 @@ export async function daemon(browserOrigin) {
     await start();
     assert.equal((await stat(item)).size, 4);
   }
+  async function shutdownDuringPut(stalled) {
+    // Reconfigure only this disposable daemon. Wait for 100 Continue before
+    // signalling, then wait for the listener to close before sending the rest.
+    await stop();
+    const config = JSON.parse(await readFile(base + "/config", "utf8"));
+    config.server.shutdown_timeout = stalled ? "3s" : "10s";
+    config.server.shutdown_cleanup = "2s";
+    await writeFile(base + "/config", JSON.stringify(config));
+    await start();
+    const name = stalled ? "stalled" : "drained";
+    const put = request(origin + "/v1/content?path=" + name, {
+      method: "PUT",
+      headers: { Authorization: "Bearer " + token, "Content-Length": "6", Expect: "100-continue" },
+    });
+    const ready = once(put, "continue");
+    const result = once(put, "response");
+    put.flushHeaders();
+    await ready;
+    put.write("abc");
+    const stopped = stop();
+    try {
+      for (let i = 0; i < 200; i++) {
+        const open = await fetch(origin + "/health", { headers: { Connection: "close" } })
+          .then((r) => r.ok, () => false);
+        if (!open) break;
+        await delay(10);
+      }
+      if (!stalled) put.end("def");
+      const [res] = await result;
+      res.resume();
+      assert.equal(res.statusCode, stalled ? 503 : 201);
+      if (stalled) assert.ok(res.headers["retry-after"]);
+    } finally {
+      put.destroy();
+      await stopped;
+    }
+    const path = base + "/tree/" + name;
+    if (stalled) await assert.rejects(stat(path), { code: "ENOENT" });
+    else assert.equal(await readFile(path, "utf8"), "abcdef");
+  }
   async function stop(signal = "SIGTERM") {
     if (child && child.exitCode === null && !child.signalCode) {
       const exit = once(child, "exit");
@@ -87,6 +127,7 @@ export async function daemon(browserOrigin) {
       start,
       stop,
       crashDuringPatch,
+      shutdownDuringPut,
       base,
       token,
       origin,

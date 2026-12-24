@@ -4,7 +4,7 @@ import { daemon } from "./daemon.mjs";
 import { writeFile, readFile, stat, unlink } from "node:fs/promises";
 import assert from "node:assert/strict";
 
-const { base, origin, token, crashDuringPatch, dispose } = await daemon("https://app.example");
+const { base, origin, token, crashDuringPatch, shutdownDuringPut, dispose } = await daemon("https://app.example");
 const target = base + "/tree/out";
 const file = Buffer.from("1234567890");
 async function backend(path, body, expected) {
@@ -61,6 +61,8 @@ try {
   const node = await backend("/" + id + "/commit", {});
   assert.equal(node.mode, "0644");
   assert.deepEqual(await readFile(target), file);
+  await shutdownDuringPut(false);
+  await shutdownDuringPut(true);
   console.log("tus-js-client: restart, renewal, offsets, conflict and commit passed");
 } finally {
   await dispose();

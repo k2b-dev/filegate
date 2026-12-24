@@ -10,6 +10,7 @@ server:
   header_timeout: 10s
   idle_timeout: 90s
   shutdown_timeout: 1m
+  shutdown_cleanup: 0s
   header_bytes: 65536
 execution: false
 workers: 32

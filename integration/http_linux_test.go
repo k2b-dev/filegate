@@ -689,3 +689,26 @@ func TestHTTP2BodyTimeout(t *testing.T) {
 		t.Fatal(res.Status, res.Proto)
 	}
 }
+
+func TestMalformedRequestBody(t *testing.T) {
+	x := setup(t)
+	s := serve(t, x, false)
+	c, err := net.Dial("tcp", s.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(c, "PUT /v1/content?path=bad HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer %s\r\nTransfer-Encoding: chunked\r\n\r\ninvalid\r\n", token)
+	res, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Fatal(res.Status)
+	}
+	if _, err = x.r.Stat("bad"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}

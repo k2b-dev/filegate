@@ -24,7 +24,10 @@ owner and permissions.
 The unit uses `ProtectSystem=strict` and allows writes under `/srv/filegate`.
 Use one shared parent for data and staging in `ReadWritePaths=` so both
 paths remain on the same mount. Check `ProtectHome`
-before using home directories. Keep `TimeoutStopSec` longer than graceful shutdown.
+before using home directories. Keep `TimeoutStopSec` longer than
+`server.shutdown_timeout`. The unit uses `KillMode=mixed` to let the daemon
+stop workers after their requests finish. Leave enough time for large transfers
+and recursive operations. A forced stop can leave a partial result.
 Use `systemctl enable --now filegate` after validation. Inspect startup failures
 with `journalctl -u filegate`.
 

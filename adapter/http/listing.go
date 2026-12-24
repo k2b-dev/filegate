@@ -53,17 +53,17 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root
 		return err
 	}
 	release()
-	c := http.NewResponseController(w)
-	defer onCancel(r.Context(), func() { _ = c.SetWriteDeadline(time.Now()) })()
-	send(progressWriter{w, c, l.TransferIdle}, 200, page)
+	out, stop := newProgressWriter(r.Context(), w, l.TransferIdle)
+	defer stop()
+	send(out, 200, page)
 	return nil
 }
 
 func stream(ctx context.Context, w http.ResponseWriter, root *domain.Root, p string, idle time.Duration) error {
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	c := http.NewResponseController(w)
-	defer onCancel(ctx, func() { _ = c.SetWriteDeadline(time.Now()) })()
-	enc := json.NewEncoder(progressWriter{w, c, idle})
+	out, stop := newProgressWriter(ctx, w, idle)
+	defer stop()
+	enc := json.NewEncoder(out)
 	count := 0
 	err := root.Scan(ctx, p, false, func(_ string, n domain.Node) error {
 		count++
@@ -71,7 +71,7 @@ func stream(ctx context.Context, w http.ResponseWriter, root *domain.Root, p str
 			return err
 		}
 		if count == 1 || count%128 == 0 {
-			return c.Flush()
+			return out.controller.Flush()
 		}
 		return nil
 	})
