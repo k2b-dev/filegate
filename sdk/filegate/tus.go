@@ -55,7 +55,8 @@ func retryAfter(res *http.Response) time.Duration {
 type progress struct {
 	mu          sync.Mutex
 	closed      bool
-	r           io.Reader
+	r           *io.SectionReader
+	sourceErr   error
 	start, sent int64
 	fn          func(int64, int64)
 	tick        func()
@@ -69,6 +70,12 @@ func (p *progress) Read(b []byte) (int, error) {
 	}
 	n, err := p.r.Read(b)
 	p.sent += int64(n)
+	if err == io.EOF && p.sent < p.r.Size() {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil && err != io.EOF && p.sourceErr == nil {
+		p.sourceErr = err
+	}
 	if n > 0 {
 		p.tick()
 	}
@@ -97,10 +104,10 @@ func request(ctx context.Context, client *http.Client, link string, data io.Read
 	defer timer.Stop()
 	method := "HEAD"
 	var body io.Reader
+	var stream *progress
 	if offset >= 0 {
 		method = "PATCH"
-		stream := &progress{r: io.NewSectionReader(data, offset, length), start: offset, fn: o.Progress, tick: func() { timer.Reset(o.Timeout) }}
-		defer stream.Close()
+		stream = &progress{r: io.NewSectionReader(data, offset, length), start: offset, fn: o.Progress, tick: func() { timer.Reset(o.Timeout) }}
 		body = stream
 	}
 	req, err := http.NewRequestWithContext(ctx, method, link, body)
@@ -114,10 +121,19 @@ func request(ctx context.Context, client *http.Client, link string, data io.Read
 		req.ContentLength = length
 	}
 	resp, err := client.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+	if stream != nil {
+		// Close fences asynchronous reads, even when Do returned early.
+		stream.Close()
+		if stream.sourceErr != nil {
+			return nil, stream.sourceErr
+		}
+	}
 	if err != nil {
 		return nil, errTransport
 	}
-	resp.Body.Close()
 	return resp, nil
 }
 
@@ -144,7 +160,7 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 	client := transport(o.HTTP)
 	offset, confirmed := int64(-1), int64(-1)
 	attempts := 0
-	renewed, accepted := false, false
+	renewed, firstUse := false, false
 	for {
 		length := int64(0)
 		if offset >= 0 {
@@ -186,7 +202,7 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 				attempts = 0
 				renewed = false
 			}
-			accepted = true
+			firstUse = false
 			confirmed, offset = next, next
 			if o.Progress != nil {
 				o.Progress(next, next)
@@ -197,9 +213,9 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 			continue
 		}
 		failure := transferFailure(status, retryAfter(res))
-		// First renewal is free. A grant that worked can expire during
-		// another stalled chunk. Never loop on a rejected replacement.
-		if status == 401 && o.Renew != nil && renewed && accepted && attempts < len(o.RetryDelays) {
+		// Only a 401 on the very first use rejects a replacement outright.
+		// An expired link after a transport retry can be renewed again.
+		if status == 401 && o.Renew != nil && renewed && !firstUse && attempts < len(o.RetryDelays) {
 			if err := waitRetry(ctx, max(o.RetryDelays[attempts], failure.RetryAfter)); err != nil {
 				return err
 			}
@@ -212,7 +228,7 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 				return ctx.Err()
 			}
 			if e == nil {
-				renewed, accepted = true, false
+				renewed, firstUse = true, true
 				link = fresh
 				failure = nil
 				break
@@ -242,6 +258,7 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 			if !failure.Retryable || attempts >= len(o.RetryDelays) {
 				return failure
 			}
+			firstUse = false
 			delay := max(o.RetryDelays[attempts], failure.RetryAfter)
 			attempts++
 			if err = waitRetry(ctx, delay); err != nil {

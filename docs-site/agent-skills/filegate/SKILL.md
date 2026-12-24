@@ -44,8 +44,8 @@ allowlist. Treat signed URLs as secrets. Never log, persist or share them.
 3. On link expiry reauthorize, POST `{}` to `/v1/uploads/{id}/lease` and
    resume from HEAD. Use a single sender per ID. A replacement PATCH may
    interrupt a previous body read. Respect Retry-After and handle TransferError.
-   The first renewal per offset is free. Further expiry of accepted links
-   consumes retries. Do not start another upload automatically.
+   The first renewal per offset is free. Further renewals, including
+   after backoff, consume retries. Stop on immediate rejection. Do not start another upload automatically.
 4. After the last confirmed byte, check permission again and POST `{}` to
    `/v1/uploads/{id}/commit`. Only a confirmed commit means saved. A missing
    ID or existing path after a lost response leaves the outcome uncertain.

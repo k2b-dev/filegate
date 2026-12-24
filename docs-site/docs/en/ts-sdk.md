@@ -64,10 +64,11 @@ The browser module exports `TransferError` with `status`, `retryable` and
 exposes `retryAfterMs`. Forward the optional signal from `renew(signal)` to
 your authorization request. Throw a typed HTTP error for a rejection.
 The first 401 allows one renewal per confirmed offset even with an empty
-retry budget. If an accepted link expires again at that offset, each additional
-renewal costs a retry. A replacement rejected immediately stops the helper.
+retry budget. Each additional renewal costs a retry, including when a link
+expires during backoff. A 401 on the first request with a replacement link
+stops the helper.
 A thrown progress callback rejects the transfer. Check the confirmed offset
 before resuming because the server may have received the chunk. Temporary renewal
-errors and network failures share it. Apply your own deadline to the
+errors and network failures share the retry budget. Apply your own deadline to the
 authorization request. The transfer idle timeout covers XHR only.
 Cancellation stops the helper even if the renewal callback is still pending.

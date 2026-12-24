@@ -73,6 +73,37 @@ try {
   }), 2);
   assert.equal(patches, 3);
 
+  for (const temporary of [503, 0]) {
+    const statuses = [200, 401, temporary, 401, 200, 204];
+    const url = origin + "/backoff/" + temporary;
+    await page.route(url, (route) => {
+      const status = statuses.shift();
+      if (status === 0) return route.abort("failed");
+      return route.fulfill({
+        status,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          "Upload-Length": "1",
+          "Upload-Offset": status === 204 ? "1" : "0",
+        },
+      });
+    });
+    const renewals = await page.evaluate(async (url) => {
+      const { resume } = await import("/browser.js");
+      let count = 0;
+      await resume(url, new Blob(["x"]), {
+        retryDelaysMs: [0, 0, 0],
+        renew: async () => {
+          count++;
+          return url;
+        },
+      });
+      return count;
+    }, url);
+    assert.equal(renewals, 2);
+    assert.equal(statuses.length, 0);
+  }
+
   const callbackUpload = await files.createUpload("callback", 1024);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));

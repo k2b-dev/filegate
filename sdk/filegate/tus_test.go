@@ -2,6 +2,7 @@ package filegate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -146,7 +147,13 @@ func TestRenewalAfterExhaustedTransportBudget(t *testing.T) {
 			renewals := 0
 			err := Resume(context.Background(), server.URL+"/old", strings.NewReader(""), 0, TransferOptions{
 				RetryDelays: make([]time.Duration, n),
-				Renew:       func(context.Context) (string, error) { renewals++; return server.URL + "/fresh", nil },
+				Renew: func(context.Context) (string, error) {
+					renewals++
+					if renewals > 1 {
+						return "", errors.New("replacement rejected immediately")
+					}
+					return server.URL + "/fresh", nil
+				},
 			})
 			server.Close()
 			if renewals != 1 || (err != nil) != denied || int(calls.Load()) != n+2 {
@@ -185,6 +192,92 @@ func TestRenewalAfterRepeatedExpiryAtSameOffset(t *testing.T) {
 		server.Close()
 		if patches.Load() != int32(budget) || renewals != budget-1 || (err == nil) != (budget == 3) {
 			t.Fatal(budget, patches.Load(), renewals, err)
+		}
+	}
+}
+
+type retryTransport struct {
+	statuses []int
+	calls    int
+}
+
+func (tr *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	if tr.calls >= len(tr.statuses) {
+		return nil, errors.New("unexpected request")
+	}
+	status := tr.statuses[tr.calls]
+	tr.calls++
+	if status == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	h := http.Header{}
+	h.Set("Tus-Resumable", "1.0.0")
+	h.Set("Upload-Length", "1")
+	h.Set("Upload-Offset", "0")
+	if status == 204 {
+		h.Set("Upload-Offset", "1")
+	}
+	return &http.Response{StatusCode: status, Header: h, Body: http.NoBody}, nil
+}
+
+func TestRenewalDuringBackoff(t *testing.T) {
+	for _, first := range []int{401, 503, 0} {
+		statuses := []int{200, 401, first}
+		want := 1
+		if first != 401 {
+			statuses = append(statuses, 401, 200, 204)
+			want = 2
+		}
+		tr := &retryTransport{statuses: statuses}
+		n := 0
+		err := Resume(context.Background(), "https://example.org/init", strings.NewReader("a"), 1, TransferOptions{
+			HTTP: &http.Client{Transport: tr}, RetryDelays: make([]time.Duration, 3),
+			Renew: func(context.Context) (string, error) { n++; return "https://example.org/link", nil },
+		})
+		if n != want || tr.calls != len(statuses) {
+			t.Fatal(first, n, tr.calls, err)
+		}
+		if first == 401 {
+			var failure *TransferError
+			if !errors.As(err, &failure) || failure.Status != 401 {
+				t.Fatal(err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type brokenSource struct {
+	calls atomic.Int32
+	err   error
+}
+
+func (s *brokenSource) ReadAt([]byte, int64) (int, error) { s.calls.Add(1); return 0, s.err }
+
+func TestLocalSourceFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Tus-Resumable", "1.0.0")
+			w.Header().Set("Upload-Offset", "0")
+			w.Header().Set("Upload-Length", "1")
+			return
+		}
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(400)
+	}))
+	defer server.Close()
+	for _, cause := range []error{errors.New("local read failed"), io.EOF} {
+		src := &brokenSource{err: cause}
+		err := Resume(context.Background(), server.URL, src, 1, TransferOptions{RetryDelays: []time.Duration{0, 0, 0}})
+		if cause == io.EOF {
+			cause = io.ErrUnexpectedEOF
+		}
+		if !errors.Is(err, cause) || src.calls.Load() != 1 {
+			t.Fatal(err, src.calls.Load())
 		}
 	}
 }

@@ -150,7 +150,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
   let confirmed = -1;
   let attempts = 0;
   let renewed = false;
-  let accepted = false;
+  let firstUse = false;
   let probe = true;
   for (;;) {
     options.signal?.throwIfAborted();
@@ -176,7 +176,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
         attempts = 0;
         renewed = false;
       }
-      accepted = true;
+      firstUse = false;
       confirmed = offset;
       options.progress?.(confirmed, confirmed);
       if (confirmed === file.size) return;
@@ -184,8 +184,8 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
       continue;
     }
     let failure: TransferError | undefined = new TransferError(status, retryAfter(result.header("Retry-After")));
-    // A replacement that worked can expire again. A rejected one is final.
-    if (status === 401 && options.renew && renewed && accepted && attempts < retry.length) {
+    // Only a 401 on the very first use rejects a replacement outright.
+    if (status === 401 && options.renew && renewed && !firstUse && attempts < retry.length) {
       if (failure.retryAfterMs > 2147483647) throw failure;
       await pause(Math.max(retry[attempts++], failure.retryAfterMs), options.signal);
       renewed = false;
@@ -194,7 +194,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
       try {
         url = await renewLink(options.renew, options.signal);
         renewed = true;
-        accepted = false;
+        firstUse = true;
         failure = undefined;
         break;
       } catch (error) {
@@ -209,6 +209,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
       }
     }
     if (failure) {
+      firstUse = false;
       if (!failure.retryable || attempts >= retry.length || failure.retryAfterMs > 2147483647) throw failure;
       await pause(Math.max(retry[attempts++], failure.retryAfterMs), options.signal);
     }
