@@ -1,32 +1,49 @@
-# @k2b/filegate
+# TypeScript client
 
-Root-scoped TypeScript client for Filegate. Use it on trusted backends; give
-browsers scoped direct URLs and the token-free `@k2b/filegate/utils` helpers.
+For this development branch, build `sdk/ts` with `npm ci` and `npm run build`.
+Use the resulting local package in your application. Only the trusted backend
+imports the authenticated client.
 
 ```ts
-import { Filegate } from "@k2b/filegate";
-const files = new Filegate({ baseUrl: "https://files.example.org", token });
-const upload = await files.root("documents").directUpload("notes.txt", 5);
-// Authorized browser: fetch(upload.url, { method: "PUT", body: "hello" })
+import { Filegate, entryPath } from "@k2b/filegate";
+
+const files = new Filegate({ baseUrl: "http://127.0.0.1:8080", token });
+for await (const node of files.stream(".")) {
+  if (node.type === "file") await files.stat(entryPath(node));
+}
+const page = await files.list(".", { sort: "modified", order: "desc" });
+const pending = await files.createUpload("reports/new.pdf", size);
 ```
 
-Read `root.info()` before relying on file IDs. `stableIds` is true only when the
-root has indexing enabled and `managed: true`, which requires exclusive Filegate
-writers. These roots expose IDs for files and directories; new IDs use UUIDv7.
-Store the root name with each ID; other roots omit public file IDs.
+Keep the ID in your authorized application context. Send the browser only
+the link. The application supplies `renew` to return a fresh link for the same
+ID after checking permissions.
 
-Use `root.resolve(id)` for the current Node, `root.contentByIDRaw(id, signal?)`
-for current bytes, or `root.directDownloadByID(id, { expiresIn?, fileName? })`
-for a browser download lease. Raw content methods preserve HTTP errors: check
-the response status. Authorize access in your backend before using any ID.
+```ts
+import { resume, sourceOf } from "@k2b/filegate/browser";
 
-IDs persist through same-root moves and content overwrites. Copies and cross-root
-moves use the destination's ID: a new target gets a new ID, while overwriting a
-target retains its existing ID. Deleting and recreating a path creates a new ID.
-A download lease binds the file ID and its path at issuance. If the file moves,
-issue a new lease by ID. The old lease cannot download another file that reuses
-the path.
+const original = sourceOf(file);
+await resume(url, file, {
+  source: original,
+  signal: controller.signal,
+  renew,
+  progress(sent, confirmed) {
+    showProgress(sent, confirmed);
+  },
+});
+```
 
-See the [TypeScript guide](https://filegate.dev/docs/en/ts-sdk),
-[transfer guide](https://filegate.dev/docs/en/uploads-downloads) and
-[portable skill](https://github.com/k2b-dev/filegate/tree/main/skills/filegate).
+Keep the original descriptor across file selection changes. Check the actual
+source independently. For a Blob, only size is available. The helper requires
+an explicit descriptor when HEAD reports previous progress. The browser uses
+XHR for chunk progress. Configure `chunkSize` (8 MiB), `idleMs` (300000) and
+`retryDelaysMs` ([1000, 2000, 5000]). Abort stops the local request.
+
+After transfer, reauthorize in the backend and call `files.commit(pending.id)`.
+For an ordinary upload, issue `files.directUpload(path, size)` and call
+`putDirect(url, file)` from the browser module. See [transfer outcomes](https://filegate.dev/docs/en/uploads-downloads).
+
+Use `files.as({ uid, gid, groups })` for a scoped client. `raw` and `contentRaw`
+return HTTP responses including failures. Higher-level calls throw
+`FilegateError` for HTTP errors. Configure `fetch` and `timeoutMs` in the
+constructor. A request signal takes precedence over the optional timeout.

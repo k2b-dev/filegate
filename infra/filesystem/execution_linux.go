@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"runtime"
 	"strconv"
@@ -21,23 +22,30 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"golang.org/x/sys/unix"
 )
 
 const workerMarker = "--filegate-execution-worker"
 const packetLimit = 64 << 10
 
-var workers = make(chan struct{}, 32)
+type inodeID struct{ Dev, Ino uint64 }
+
+func directoryIdentity(d *os.File) (inodeID, error) {
+	var st unix.Stat_t
+	err := unix.Fstat(int(d.Fd()), &st)
+	return inodeID{uint64(st.Dev), st.Ino}, err
+}
 
 type executionRequest struct {
-	Op         string          `json:"op"`
-	Path       string          `json:"path,omitempty"`
-	Target     string          `json:"target,omitempty"`
-	Flags      int             `json:"flags,omitempty"`
-	Mode       os.FileMode     `json:"mode,omitempty"`
-	Replace    bool            `json:"replace,omitempty"`
-	Recursive  bool            `json:"recursive,omitempty"`
+	SourceParent, TargetParent, Entry *inodeID
+	Op                                string      `json:"op"`
+	Path                              string      `json:"path,omitempty"`
+	Target                            string      `json:"target,omitempty"`
+	Flags                             int         `json:"flags,omitempty"`
+	Mode                              os.FileMode `json:"mode,omitempty"`
+	Replace                           bool        `json:"replace,omitempty"`
+
 	UID        int             `json:"uid,omitempty"`
 	GID        int             `json:"gid,omitempty"`
 	Groups     []uint32        `json:"groups,omitempty"`
@@ -47,8 +55,7 @@ type executionRequest struct {
 	PrivateIno uint64          `json:"privateIno,omitempty"`
 }
 
-// Worker requests carry Linux path bytes, including names loaded from durable
-// identity claims. This private protocol must not sanitize them through JSON.
+// Worker requests preserve arbitrary Linux filename bytes across JSON.
 type executionRequestJSON executionRequest
 
 func (q executionRequest) MarshalJSON() ([]byte, error) {
@@ -65,6 +72,7 @@ func (q executionRequest) MarshalJSON() ([]byte, error) {
 		TargetBytes []byte `json:"targetBytes,omitempty"`
 	}{executionRequestJSON(q), source, target})
 }
+
 func (q *executionRequest) UnmarshalJSON(b []byte) error {
 	var stored struct {
 		executionRequestJSON
@@ -100,6 +108,9 @@ type packetReader struct {
 
 type executionFiles struct {
 	*Files
+	*worker
+}
+type worker struct {
 	conn     *net.UnixConn
 	reader   packetReader
 	cmd      *exec.Cmd
@@ -121,6 +132,7 @@ func packetConn(file *os.File) (*net.UnixConn, error) {
 	}
 	return u, nil
 }
+
 func sendPacket(c *net.UnixConn, value any, file *os.File) error {
 	b, err := json.Marshal(value)
 	if err != nil {
@@ -139,6 +151,7 @@ func sendPacket(c *net.UnixConn, value any, file *os.File) error {
 	}
 	return err
 }
+
 func (r *packetReader) read(c *net.UnixConn, value any) (*os.File, error) {
 	b, control := r.payload[:], r.ancillary[:unix.CmsgSpace(4*4)]
 	n, on, flags, _, err := c.ReadMsgUnix(b, control)
@@ -192,14 +205,14 @@ func (f *Files) WithExecution(ctx context.Context, uid, gid uint32, groups []uin
 		return nil, nil, err
 	}
 	select {
-	case workers <- struct{}{}:
+	case f.workers <- struct{}{}:
 	default:
 		return nil, nil, fmt.Errorf("unix execution capacity: %w", domain.ErrExecutionCapacity)
 	}
 	release := true
 	defer func() {
 		if release {
-			<-workers
+			<-f.workers
 		}
 	}()
 	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
@@ -235,9 +248,9 @@ func (f *Files) WithExecution(ctx context.Context, uid, gid uint32, groups []uin
 		conn.Close()
 		return nil, nil, fmt.Errorf("start Unix execution worker: %w", err)
 	}
-	e := &executionFiles{Files: f, conn: conn, cmd: cmd, done: make(chan struct{}), uid: uid, gid: gid}
+	e := &executionFiles{Files: f, worker: &worker{conn: conn, cmd: cmd, done: make(chan struct{}), uid: uid, gid: gid}}
 	release = false
-	go func() { _ = cmd.Wait(); <-workers; close(e.done) }()
+	go func() { _ = cmd.Wait(); <-f.workers; close(e.done) }()
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -252,6 +265,7 @@ func (f *Files) WithExecution(ctx context.Context, uid, gid uint32, groups []uin
 	}
 	return e, func() { _ = e.Close() }, nil
 }
+
 func (e *executionFiles) Close() error {
 	e.once.Do(func() {
 		e.conn.Close()
@@ -260,19 +274,28 @@ func (e *executionFiles) Close() error {
 	<-e.done
 	return nil
 }
+
 func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply, *os.File, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_ = e.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = e.conn.SetDeadline(time.Now().Add(e.workerTimeout))
 	var reply executionReply
 	if err := sendPacket(e.conn, q, file); err != nil {
 		_ = e.Close()
-		return reply, nil, err
+		if errors.Is(err, domain.ErrLimit) {
+			return reply, nil, err
+		}
+		// SOCK_SEQPACKET sends a whole request or none.
+		return reply, nil, domain.ErrExecutionInterrupted
 	}
 	output, err := e.reader.read(e.conn, &reply)
 	if err != nil {
 		_ = e.Close()
-		return reply, nil, err
+		switch q.Op {
+		case "remove", "rename", "mkdir", "publish", "setACL", "chmod", "chown", "clearACL":
+			return reply, nil, domain.ErrUncertain
+		}
+		return reply, nil, domain.ErrExecutionInterrupted
 	}
 	if reply.Error != "" {
 		if output != nil {
@@ -280,6 +303,8 @@ func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply
 		}
 		var cause error
 		switch reply.Kind {
+		case "conflict":
+			cause = domain.ErrConflict
 		case "permission":
 			cause = os.ErrPermission
 		case "notExist":
@@ -303,8 +328,11 @@ func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply
 	}
 	return reply, output, nil
 }
+
+const privateDescriptor = "staging-entry"
+
 func privatePath(p string) bool   { return p == ".filegate" || strings.HasPrefix(p, ".filegate/") }
-func privateFile(f *os.File) bool { return privatePath(f.Name()) }
+func privateFile(f *os.File) bool { return f.Name() == privateDescriptor }
 func (e *executionFiles) Open(p string, flags int, mode os.FileMode) (*os.File, error) {
 	if privatePath(p) {
 		return e.Files.Open(p, flags, mode)
@@ -316,16 +344,10 @@ func (e *executionFiles) Open(p string, flags int, mode os.FileMode) (*os.File, 
 	if f == nil {
 		return nil, io.ErrUnexpectedEOF
 	}
-	// Keep the public path on the descriptor for metadata dispatch.
-	// Transfer ownership without two os.File finalizers referring to the same fd.
-	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	f.Close()
-	if err != nil {
-		return nil, err
-	}
-	unix.CloseOnExec(fd)
-	return os.NewFile(uintptr(fd), p), nil
+	// The received descriptor already has close-on-exec and a public label.
+	return f, nil
 }
+
 func (e *executionFiles) MetadataOpen(p string) (*os.File, error) {
 	if privatePath(p) {
 		return e.Files.Open(p, os.O_RDONLY, 0)
@@ -338,40 +360,108 @@ func (e *executionFiles) MetadataOpen(p string) (*os.File, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() && !st.IsDir() {
+		return nil, os.ErrInvalid
+	}
 	fd, err := unix.Open("/proc/self/fd/"+strconv.FormatUint(uint64(f.Fd()), 10), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(fd), p), nil
+	return os.NewFile(uintptr(fd), "metadata"), nil
 }
+
+func (e *executionFiles) StatChild(dir *os.File, name string) (os.FileInfo, error) {
+	_, out, err := e.call(executionRequest{Op: "child", Path: name}, dir)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, io.ErrUnexpectedEOF
+	}
+	defer out.Close()
+	return out.Stat()
+}
+
 func (e *executionFiles) Stat(p string) (os.FileInfo, error) {
-	f, err := e.MetadataOpen(p)
+	f, err := e.Open(p, unix.O_PATH, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	return f.Stat()
 }
+
+// Keep the credentialed adapter around the scoped sync batch.
+func (e *executionFiles) BatchDirectorySync() (domain.Files, func() error) {
+	view := *e.Files
+	view.dirty = make(map[int]*os.File)
+	return &executionFiles{Files: &view, worker: e.worker}, view.flush
+}
+
+// Keep the actual parents open for fsync. The worker must independently
+// resolve them with the actor's credentials and match the pinned identities.
+func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
+	parents := []struct {
+		path string
+		id   **inodeID
+		dir  *os.File
+	}{{path: q.Path, id: &q.SourceParent}, {path: q.Target, id: &q.TargetParent}}
+	for i := range parents {
+		v := &parents[i]
+		if v.path == "" {
+			continue
+		}
+		// Resolve as the actor before obtaining the descriptor used for fsync.
+		d, err := e.MetadataOpen(path.Dir(v.path))
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		v.dir = d
+		id, err := directoryIdentity(d)
+		if err != nil {
+			return err
+		}
+		if *v.id != nil && **v.id != id {
+			return domain.ErrConflict
+		}
+		*v.id = &id
+	}
+	if _, _, err := e.call(q, private); err != nil {
+		return err
+	}
+	var result error
+	if private != nil && private.Sync() != nil {
+		result = domain.ErrUncertain
+	}
+	for _, v := range parents {
+		if v.dir != nil && e.syncParent(v.dir, v.path) != nil {
+			result = domain.ErrUncertain
+		}
+	}
+	return result
+}
 func (e *executionFiles) Mkdir(p string, mode os.FileMode) error {
 	if privatePath(p) {
 		return e.Files.Mkdir(p, mode)
 	}
-	_, _, err := e.call(executionRequest{Op: "mkdir", Path: p, Mode: mode}, nil)
-	if err != nil {
-		return err
-	}
-	return e.Files.Sync(path.Dir(p))
+	return e.mutate(executionRequest{Op: "mkdir", Path: p, Mode: mode}, nil)
 }
-func (e *executionFiles) Remove(p string, recursive bool) error {
+func (e *executionFiles) RemoveObserved(p string, parent, entry os.FileInfo) error {
+	return e.mutate(executionRequest{Op: "remove", Path: p, SourceParent: e.observedID(parent), Entry: e.observedID(entry)}, nil)
+}
+
+func (e *executionFiles) Remove(p string) error {
 	if privatePath(p) {
-		return e.Files.Remove(p, recursive)
+		return e.Files.Remove(p)
 	}
-	_, _, err := e.call(executionRequest{Op: "remove", Path: p, Recursive: recursive}, nil)
-	if err != nil {
-		return err
-	}
-	return e.Files.Sync(path.Dir(p))
+	return e.mutate(executionRequest{Op: "remove", Path: p}, nil)
 }
+
 func (e *executionFiles) Chmod(f *os.File, mode os.FileMode) error {
 	if privateFile(f) {
 		return f.Chmod(mode)
@@ -379,6 +469,7 @@ func (e *executionFiles) Chmod(f *os.File, mode os.FileMode) error {
 	_, _, err := e.call(executionRequest{Op: "chmod", Mode: mode}, f)
 	return err
 }
+
 func (e *executionFiles) Chown(f *os.File, uid, gid int) error {
 	if privateFile(f) {
 		return f.Chown(uid, gid)
@@ -386,6 +477,7 @@ func (e *executionFiles) Chown(f *os.File, uid, gid int) error {
 	_, _, err := e.call(executionRequest{Op: "chown", UID: uid, GID: gid}, f)
 	return err
 }
+
 func (e *executionFiles) GetACL(f *os.File, scope domain.ACLScope) (domain.ACL, error) {
 	if privateFile(f) {
 		return e.Files.GetACL(f, scope)
@@ -393,6 +485,7 @@ func (e *executionFiles) GetACL(f *os.File, scope domain.ACLScope) (domain.ACL, 
 	reply, _, err := e.call(executionRequest{Op: "getACL", Scope: scope}, f)
 	return reply.ACL, err
 }
+
 func (e *executionFiles) SetACL(f *os.File, scope domain.ACLScope, acl domain.ACL) error {
 	if privateFile(f) {
 		return e.Files.SetACL(f, scope, acl)
@@ -400,6 +493,7 @@ func (e *executionFiles) SetACL(f *os.File, scope domain.ACLScope, acl domain.AC
 	_, _, err := e.call(executionRequest{Op: "setACL", Scope: scope, ACL: acl}, f)
 	return err
 }
+
 func (e *executionFiles) ClearDefaultACL(f *os.File) error {
 	if privateFile(f) {
 		return e.Files.ClearDefaultACL(f)
@@ -407,21 +501,31 @@ func (e *executionFiles) ClearDefaultACL(f *os.File) error {
 	_, _, err := e.call(executionRequest{Op: "clearACL"}, f)
 	return err
 }
+
 func (e *executionFiles) Rename(a, b string, replace bool) error {
 	if privatePath(a) && privatePath(b) {
 		return e.Files.Rename(a, b, replace)
 	}
-	if !privatePath(a) && !privatePath(b) {
-		_, _, err := e.call(executionRequest{Op: "rename", Path: a, Target: b, Replace: replace}, nil)
+	if !privatePath(a) && privatePath(b) {
+		return os.ErrInvalid
+	}
+	if !privatePath(a) {
+		return e.mutate(executionRequest{Op: "rename", Path: a, Target: b, Replace: replace}, nil)
+	}
+	// A resumable upload already has a dedicated private directory. Keep
+	// its inode at the recorded location until the final rename, even on crash.
+	if strings.HasPrefix(a, ".filegate/filegate-v8/tus-") && strings.HasSuffix(a, "/data/item") {
+		dir, err := e.Files.Open(path.Dir(a), os.O_RDONLY, 0)
 		if err != nil {
 			return err
 		}
-		if err = e.Files.Sync(path.Dir(b)); err != nil {
+		defer dir.Close()
+		if err = dir.Chown(int(e.uid), int(e.gid)); err != nil {
 			return err
 		}
-		return e.Files.Sync(path.Dir(a))
+		return e.publish(dir, a, b, replace)
 	}
-	bridge := ".filegate/staging/exec-" + uuid.NewString()
+	bridge := ".filegate/filegate-v8/exec-" + uuid.NewString()
 	if err := e.Files.Mkdir(bridge, 0700); err != nil {
 		return err
 	}
@@ -431,40 +535,38 @@ func (e *executionFiles) Rename(a, b string, replace bool) error {
 	}
 	defer directory.Close()
 	if err = directory.Chown(int(e.uid), int(e.gid)); err != nil {
-		e.Files.Remove(bridge, true)
+		e.Files.Remove(bridge)
 		return err
 	}
 	item := bridge + "/item"
 	// Cleanup only after the worker reply (or after killing and reaping it on an
 	// interrupted exchange), so it cannot mutate a removed or reused directory.
-	defer func() { _ = e.Files.Remove(bridge, true) }()
-	if privatePath(a) {
-		if err = e.Files.Rename(a, item, false); err != nil {
-			return err
-		}
-		_, _, err = e.call(executionRequest{Op: "publish", Target: b, Replace: replace}, directory)
-		if err != nil {
-			if _, check := e.Files.Stat(item); check == nil {
-				_ = e.Files.Rename(item, a, false)
-			}
-			return err
-		}
-		if err = e.Files.Sync(path.Dir(b)); err != nil {
-			return err
-		}
-	} else {
-		_, _, err = e.call(executionRequest{Op: "quarantine", Path: a}, directory)
-		if err != nil {
-			return err
-		}
-		if err = e.Files.Sync(path.Dir(a)); err != nil {
-			return err
-		}
-		if err = e.Files.Rename(item, b, replace); err != nil {
-			return err
+	defer e.Files.Remove(bridge)
+	if err = e.Files.Rename(a, item, false); err != nil {
+		return err
+	}
+	err = e.publish(directory, item, b, replace)
+	if err != nil && !errors.Is(err, domain.ErrUncertain) {
+		if rollback := e.Files.Rename(item, a, false); rollback != nil {
+			return errors.Join(err, rollback)
 		}
 	}
-	return directory.Sync()
+	return err
+}
+
+func (e *executionFiles) publish(dir *os.File, item, target string, replace bool) error {
+	err := e.mutate(executionRequest{Op: "publish", Target: target, Replace: replace}, dir)
+	if err != nil {
+		_, check := e.Files.Stat(item)
+		if errors.Is(check, os.ErrNotExist) {
+			return fmt.Errorf("%w: %v", domain.ErrUncertain, err)
+		}
+		if check == nil && errors.Is(err, domain.ErrUncertain) {
+			return domain.ErrExecutionInterrupted
+		}
+		return err
+	}
+	return nil
 }
 
 // RunExecutionWorker handles the private worker entry point before CLI or test
@@ -476,6 +578,9 @@ func RunExecutionWorker() (bool, error) {
 	if os.Geteuid() != 0 {
 		return true, os.ErrPermission
 	}
+	// The parent coordinates shutdown, including terminal process-group signals.
+	// Socket closure and the parent-death SIGKILL still terminate this worker.
+	signal.Ignore(syscall.SIGTERM, syscall.SIGINT)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
@@ -532,6 +637,8 @@ func RunExecutionWorker() (bool, error) {
 				reply.Errno = int(errno)
 			}
 			switch {
+			case errors.Is(err, domain.ErrConflict):
+				reply.Kind = "conflict"
 			case errors.Is(err, os.ErrPermission):
 				reply.Kind = "permission"
 			case errors.Is(err, os.ErrNotExist):
@@ -555,17 +662,35 @@ func RunExecutionWorker() (bool, error) {
 		}
 	}
 }
+
 func executeRequest(f *Files, q executionRequest, input *os.File) (executionReply, *os.File, error) {
 	var reply executionReply
 	if q.Path != "" && privatePath(q.Path) || q.Target != "" && privatePath(q.Target) {
 		return reply, nil, os.ErrPermission
 	}
-	metadata := q.Op == "chmod" || q.Op == "chown" || q.Op == "getACL" || q.Op == "setACL" || q.Op == "clearACL" || q.Op == "publish" || q.Op == "quarantine"
+	metadata := q.Op == "child" || q.Op == "chmod" || q.Op == "chown" || q.Op == "getACL" || q.Op == "setACL" || q.Op == "clearACL" || q.Op == "publish"
 	if metadata != (input != nil) {
 		return reply, nil, os.ErrInvalid
 	}
 	var err error
+	f.expected = nil
+	if q.SourceParent != nil || q.TargetParent != nil {
+		f.expected = make(map[string]inodeID, 2)
+		if q.SourceParent != nil {
+			f.expected[path.Dir(q.Path)] = *q.SourceParent
+		}
+		if q.TargetParent != nil {
+			f.expected[path.Dir(q.Target)] = *q.TargetParent
+		}
+	}
 	switch q.Op {
+	case "child":
+		if q.Path == "" || q.Path == "." || q.Path == ".." || strings.Contains(q.Path, "/") {
+			return reply, nil, os.ErrInvalid
+		}
+		child := Files{root: input, protectPrivate: true, privateDev: f.privateDev, privateIno: f.privateIno}
+		out, err := child.Open(q.Path, unix.O_PATH, 0)
+		return reply, out, err
 	case "open":
 		var out *os.File
 		out, err = f.Open(q.Path, q.Flags, q.Mode)
@@ -573,7 +698,7 @@ func executeRequest(f *Files, q executionRequest, input *os.File) (executionRepl
 	case "mkdir":
 		err = f.Mkdir(q.Path, q.Mode)
 	case "remove":
-		err = f.Remove(q.Path, q.Recursive)
+		err = f.remove(q.Path, nil, q.Entry)
 	case "rename":
 		err = f.Rename(q.Path, q.Target, q.Replace)
 	case "chmod":
@@ -586,14 +711,10 @@ func executeRequest(f *Files, q executionRequest, input *os.File) (executionRepl
 		err = f.SetACL(input, q.Scope, q.ACL)
 	case "clearACL":
 		err = f.ClearDefaultACL(input)
-	case "publish", "quarantine":
-		p := q.Target
-		if q.Op == "quarantine" {
-			p = q.Path
-		}
+	case "publish":
 		var parent *os.File
 		var name string
-		parent, name, err = f.parent(p)
+		parent, name, err = f.parent(q.Target)
 		if err != nil {
 			break
 		}
@@ -602,11 +723,7 @@ func executeRequest(f *Files, q executionRequest, input *os.File) (executionRepl
 		if q.Replace {
 			flags = 0
 		}
-		if q.Op == "publish" {
-			err = unix.Renameat2(int(input.Fd()), "item", int(parent.Fd()), name, flags)
-		} else {
-			err = unix.Renameat2(int(parent.Fd()), name, int(input.Fd()), "item", unix.RENAME_NOREPLACE)
-		}
+		err = unix.Renameat2(int(input.Fd()), "item", int(parent.Fd()), name, flags)
 	default:
 		err = os.ErrInvalid
 	}

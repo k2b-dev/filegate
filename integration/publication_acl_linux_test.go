@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 )
 
 func TestPublicationExplicitAccessACL(t *testing.T) {
@@ -24,20 +24,20 @@ func TestPublicationExplicitAccessACL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, session := range []bool{false, true} {
-		t.Run(map[bool]string{false: "direct", true: "session"}[session], func(t *testing.T) {
-			x := setup(t, false, false)
+	for _, resumable := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct", true: "resumable"}[resumable], func(t *testing.T) {
+			x := setup(t)
 			opts := domain.WriteOptions{AccessACL: &acl}
 			var n domain.Node
-			if session {
-				s, e := x.r.CreateSession("file", 3, opts, "")
+			if resumable {
+				s, e := x.r.CreateUpload("file", 3, opts)
 				if e != nil {
 					t.Fatal(e)
 				}
-				if _, e = x.r.PutSegment(ctx, s.ID, 0, strings.NewReader("new")); e != nil {
+				if _, e = x.r.Append(ctx, s.ID, 0, 3, strings.NewReader("new")); e != nil {
 					t.Fatal(e)
 				}
-				n, err = x.r.CommitSession(ctx, s.ID)
+				n, err = x.r.CommitUpload(s.ID)
 			} else {
 				n, err = x.r.Put(ctx, "file", strings.NewReader("new"), opts)
 			}
@@ -53,9 +53,7 @@ func TestPublicationExplicitAccessACL(t *testing.T) {
 			}
 			// An explicit mode is applied last: named entries remain, with its group
 			// bits defining their effective ACL mask.
-			opts.OnConflict = "overwrite"
-			opts.Ownership = &domain.Ownership{Mode: "0600"}
-			n, e = x.r.Put(ctx, "file", strings.NewReader("replacement"), opts)
+			n, e = x.r.SetOwnership("file", &domain.Ownership{Mode: "0600"})
 			if e != nil || n.Mode != "0600" {
 				t.Fatal(n, e)
 			}

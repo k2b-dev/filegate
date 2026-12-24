@@ -1,62 +1,101 @@
+//go:build linux
+
 package cli
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 )
 
-func TestStaticConfigValidation(t *testing.T) {
-	base := t.TempDir()
-	data := filepath.Join(base, "data")
-	os.Mkdir(data, 0700)
-	token := filepath.Join(base, "token")
-	os.WriteFile(token, []byte(strings.Repeat("t", 32)), 0600)
-	source := fmt.Sprintf("server:\n  public_url: http://localhost:8080\nauth:\n  token_file: %s\nstate_dir: %s\nroots:\n  - name: cloud\n    path: %s\n    index: true\n    versioning:\n      enabled: true\n", token, filepath.Join(base, "state"), data)
-	file := filepath.Join(base, "config.yaml")
-	os.WriteFile(file, []byte(source), 0600)
-	cfg, e := LoadConfig(file)
+func TestConfigExamples(t *testing.T) {
+	dir := t.TempDir()
+	data, private := filepath.Join(dir, "cloud"), filepath.Join(dir, "private")
+	for _, name := range []string{data, private} {
+		if e := os.Mkdir(name, 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := os.WriteFile(dir+"/token", []byte(strings.Repeat("x", 32)), 0600); e != nil {
+		t.Fatal(e)
+	}
+	example := func(name string) string {
+		text, e := os.ReadFile("../packaging/config/" + name + ".yaml")
+		if e != nil {
+			t.Fatal(e)
+		}
+		return strings.NewReplacer("/srv/filegate", dir, "/etc/filegate", dir).Replace(string(text))
+	}
+	load := func(text string) (Config, error) {
+		if e := os.WriteFile(dir+"/config", []byte(text), 0600); e != nil {
+			t.Fatal(e)
+		}
+		return LoadConfig(dir + "/config")
+	}
+	minimal, full := example("conf"), example("writable.example")
+	c, e := load(minimal)
+	if e != nil || !c.ReadOnly || c.Server.Listen != "127.0.0.1:8080" || c.Execution || c.Tus.Enabled || c.Staging != "" {
+		t.Fatal(c, e)
+	}
+	c, e = load(full)
+	if e != nil || c.ReadOnly || !c.Tus.Enabled || c.Limits != defaults().Limits || c.Tus.UploadLimits != defaults().Tus.UploadLimits {
+		t.Fatal(c, e)
+	}
+	if children, e := os.ReadDir(private); e != nil || len(children) > 0 {
+		t.Fatal("validate changed staging", e)
+	}
+	f, e := filesystem.Open(data)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if cfg.Roots[0].Versioning.Keep.Last != 10 || cfg.Roots[0].Versioning.Keep.Daily != 30 {
-		t.Fatal("missing default retention")
+	defer f.Close()
+	if e = f.AttachStage(private); e != nil {
+		t.Fatal(e)
 	}
-	if cfg.Roots[0].Versioning.Cooldown != "1m" {
-		t.Fatal("wrong default")
+	if _, e = load(full); e != nil {
+		t.Fatal("validate against running service", e)
 	}
-	for _, bad := range []string{strings.Replace(source, "index: true", "index: false", 1), source + "s3: {}\n", strings.Replace(source, filepath.Join(base, "state"), filepath.Join(data, "state"), 1), source + "---\nroots: []\n"} {
-		os.WriteFile(file, []byte(bad), 0600)
-		if _, e = LoadConfig(file); e == nil {
-			t.Fatal("invalid config accepted", bad)
+	other, e := filesystem.Open(data)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer other.Close()
+	if other.AttachStage(private) == nil {
+		t.Fatal("second writer")
+	}
+	for _, extra := range []string{"roots: []", "index: true", "state_dir: /old", "versioning: {}", "managed: true"} {
+		if _, e = load(minimal + extra); e == nil || !strings.Contains(e.Error(), "migration") {
+			t.Error(extra, e)
 		}
 	}
-}
-
-func TestSearchTopKConfig(t *testing.T) {
-	base := t.TempDir()
-	data := filepath.Join(base, "data")
-	if err := os.Mkdir(data, 0700); err != nil {
-		t.Fatal(err)
-	}
-	source := fmt.Sprintf("server:\n  public_url: http://localhost:8080\nauth:\n  token_file: %s\nstate_dir: %s\nroots:\n  - name: docs\n    path: %s\n", filepath.Join(base, "token"), filepath.Join(base, "state"), data)
-	file := filepath.Join(base, "config.yaml")
-	for _, tc := range []struct {
-		yaml    string
-		want    int
-		invalid bool
-	}{
-		{"", 1000, false}, {"search:\n  topK: 7\n", 7, false}, {"search:\n  topK: 100000\n", 100000, false},
-		{"search:\n  topK: 0\n", 0, true}, {"search:\n  topK: -1\n", 0, true}, {"search:\n  topK: 100001\n", 0, true}, {"search:\n  topK: many\n", 0, true},
+	for _, text := range []string{
+		minimal + "tus: {enabled: true}",
+		minimal + "staging_dir: " + private,
+		minimal + "---\n{}",
+		minimal + "server: {listen: 'localhost:999999'}",
+		minimal + "server: {public_url: 'https://example.org/path'}",
+		minimal + "server: {shutdown_cleanup: -1s}",
+		minimal + "server: {shutdown_timeout: 2s, shutdown_cleanup: 2s}",
+		minimal + "limits: {page: 5000}",
+		minimal + "limits: {mutations: 0}",
+		minimal + "limits: {stream_entries: 0}",
+		minimal + "limits: {takeover_timeout: 0s}",
+		minimal + "limits: {mutation_time: -1s}",
+		minimal + "limits: {lease: 10m}",
+		minimal + "limits: {file_bytes: 9223372036854775808}",
+		strings.ReplaceAll(full, private, data),
 	} {
-		if err := os.WriteFile(file, []byte(source+tc.yaml), 0600); err != nil {
-			t.Fatal(err)
+		if _, e = load(text); e == nil {
+			t.Error("accepted invalid configuration", text)
 		}
-		cfg, err := LoadConfig(file)
-		if (err != nil) != tc.invalid || !tc.invalid && cfg.Search.TopK != tc.want {
-			t.Fatalf("%q: topK=%d err=%v", tc.yaml, cfg.Search.TopK, err)
-		}
+	}
+	if e = os.Chmod(private, 0755); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = load(full); e == nil {
+		t.Fatal("unsafe staging permissions")
 	}
 }

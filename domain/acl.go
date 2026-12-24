@@ -119,9 +119,6 @@ func (r *Root) aclFile(p string, scope ACLScope) (*os.File, string, error) {
 	if e != nil {
 		return nil, "", e
 	}
-	if e = r.guard(); e != nil {
-		return nil, "", e
-	}
 	f, e := r.openMetadata(p)
 	if e != nil {
 		return nil, "", e
@@ -143,8 +140,6 @@ func (r *Root) GetACL(p string, scope ACLScope) (ACL, error) {
 	if scope != AccessACL && scope != DefaultACL {
 		return ACL{}, fmt.Errorf("%w: scope must be access or default", ErrInvalidACL)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	f, _, e := r.aclFile(p, scope)
 	if e != nil {
 		return ACL{}, e
@@ -158,9 +153,10 @@ func (r *Root) SetACL(p string, scope ACLScope, acl ACL) (ACL, error) {
 	if e != nil {
 		return ACL{}, e
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	f, p, e := r.aclFile(p, scope)
+	if _, err := r.mutable(p); err != nil {
+		return ACL{}, err
+	}
+	f, _, e := r.aclFile(p, scope)
 	if e != nil {
 		return ACL{}, e
 	}
@@ -168,6 +164,12 @@ func (r *Root) SetACL(p string, scope ACLScope, acl ACL) (ACL, error) {
 	before, e := f.Stat()
 	if e != nil {
 		return ACL{}, e
+	}
+	if scope == AccessACL && before.Mode()&os.ModeSetgid != 0 {
+		_, _, _, gid, _ := r.Files.Identity(before)
+		if !r.canSetGroup(gid) {
+			return ACL{}, os.ErrPermission
+		}
 	}
 	if e = r.Files.SetACL(f, scope, acl); e != nil {
 		return ACL{}, e
@@ -179,31 +181,27 @@ func (r *Root) SetACL(p string, scope ACLScope, acl ACL) (ACL, error) {
 		if special != 0 {
 			after, e := f.Stat()
 			if e != nil {
-				return ACL{}, e
+				return ACL{}, ErrUncertain
 			}
 			if e = r.chmod(f, after.Mode().Perm()|special); e != nil {
-				return ACL{}, e
+				return ACL{}, ErrUncertain
 			}
 		}
 	}
 	if e = f.Sync(); e != nil {
-		return ACL{}, e
+		return ACL{}, ErrUncertain
 	}
-	if scope == AccessACL {
-		n, e := r.node(p, true)
-		if e != nil {
-			return ACL{}, e
-		}
-		if e = r.indexNode(n); e != nil {
-			return ACL{}, e
-		}
+	got, err := r.Files.GetACL(f, scope)
+	if err != nil {
+		return ACL{}, ErrUncertain
 	}
-	return r.Files.GetACL(f, scope)
+	return got, nil
 }
 
 func (r *Root) ClearDefaultACL(p string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if _, err := r.mutable(p); err != nil {
+		return err
+	}
 	f, _, e := r.aclFile(p, DefaultACL)
 	if e != nil {
 		return e
@@ -212,5 +210,8 @@ func (r *Root) ClearDefaultACL(p string) error {
 	if e = r.Files.ClearDefaultACL(f); e != nil {
 		return e
 	}
-	return f.Sync()
+	if err := f.Sync(); err != nil {
+		return ErrUncertain
+	}
+	return nil
 }

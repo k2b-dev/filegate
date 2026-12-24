@@ -2,9 +2,7 @@
 set -eu
 
 ETC_DIR="${FILEGATE_ETC_DIR:-/etc/filegate}"
-STATE_DIR="${FILEGATE_STATE_DIR:-/var/lib/filegate}"
 DATA_DIR="${FILEGATE_DATA_DIR:-/srv/filegate/cloud}"
-LOG_DIR="${FILEGATE_LOG_DIR:-/var/log/filegate}"
 BINDIR="${FILEGATE_BINDIR:-/usr/bin}"
 
 print_fg_alias_snippet() {
@@ -75,13 +73,15 @@ install_fg_command() {
   fi
 }
 
-mkdir -p "${ETC_DIR}" "${STATE_DIR}" "${DATA_DIR}" "${LOG_DIR}"
-chmod 0750 "${STATE_DIR}" "${DATA_DIR}" "${LOG_DIR}"
-install_fg_command
-
-if id -u filegate >/dev/null 2>&1; then
-  chown filegate:filegate "${STATE_DIR}" "${DATA_DIR}" "${LOG_DIR}"
+mkdir -p "${ETC_DIR}"
+if [ ! -e "${DATA_DIR}" ] && [ ! -L "${DATA_DIR}" ]; then
+  mkdir -p "$(dirname "${DATA_DIR}")"
+  mkdir -m 0750 "${DATA_DIR}"
+  if id -u filegate >/dev/null 2>&1; then
+    chown filegate:filegate "${DATA_DIR}"
+  fi
 fi
+install_fg_command
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload >/dev/null 2>&1 || true

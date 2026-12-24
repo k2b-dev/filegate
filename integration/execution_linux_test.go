@@ -5,14 +5,13 @@ package integration_test
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/k2b-dev/filegate/v7/domain"
-	"github.com/k2b-dev/filegate/v7/infra/filesystem"
+	"github.com/k2b-dev/filegate/v8/domain"
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 )
 
 func TestMain(m *testing.M) {
@@ -30,12 +29,12 @@ const executionUID uint32 = 21001
 const executionGID uint32 = 21002
 const executionGroup uint32 = 21003
 
-func executionFixture(t *testing.T, index, versions bool) *fixture {
+func executionFixture(t *testing.T) *fixture {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("Unix execution integration requires a root daemon")
 	}
-	x := setup(t, index, versions)
+	x := setup(t)
 	x.r.Config.Execution = true
 	if err := os.Chmod(x.data, 0777); err != nil {
 		t.Fatal(err)
@@ -71,7 +70,7 @@ func requireExecutionDenied(t *testing.T, err error) {
 }
 
 func TestExecutionReadTraversalAndLeafPermissions(t *testing.T) {
-	x := executionFixture(t, false, false)
+	x := executionFixture(t)
 	executionFile(t, x, "private", 0600)
 	if err := os.Mkdir(filepath.Join(x.data, "blocked"), 0700); err != nil {
 		t.Fatal(err)
@@ -92,7 +91,7 @@ func TestExecutionReadTraversalAndLeafPermissions(t *testing.T) {
 	if got := read(t, r, "search/leaf"); got != "private bytes" {
 		t.Fatal(got)
 	}
-	if _, err := r.List(ctx, "search", domain.ListingOptions{Limit: 10}); err == nil {
+	if _, err := r.List(ctx, "search", "", domain.ListingOptions{Limit: 10}, 10); err == nil {
 		t.Fatal("execute-only directory was listed")
 	} else {
 		requireExecutionDenied(t, err)
@@ -103,7 +102,7 @@ func TestExecutionReadTraversalAndLeafPermissions(t *testing.T) {
 }
 
 func TestExecutionSupplementaryGroupACLAndMask(t *testing.T) {
-	x := executionFixture(t, false, false)
+	x := executionFixture(t)
 	executionFile(t, x, "group", 0600)
 	group := executionGroup
 	acl := domain.ACL{Entries: []domain.ACLEntry{
@@ -134,7 +133,7 @@ func TestExecutionSupplementaryGroupACLAndMask(t *testing.T) {
 }
 
 func TestExecutionPublicationPermissionsAndInheritance(t *testing.T) {
-	x := executionFixture(t, false, false)
+	x := executionFixture(t)
 	if err := os.Mkdir(filepath.Join(x.data, "denied"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +168,7 @@ func TestExecutionPublicationPermissionsAndInheritance(t *testing.T) {
 }
 
 func TestExecutionStickyReplacementAndPublicMetadata(t *testing.T) {
-	x := executionFixture(t, false, false)
+	x := executionFixture(t)
 	if err := os.Mkdir(filepath.Join(x.data, "sticky"), 0777); err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +178,7 @@ func TestExecutionStickyReplacementAndPublicMetadata(t *testing.T) {
 	executionFile(t, x, "sticky/other", 0644)
 	executionFile(t, x, "metadata", 0666)
 	r := executionView(t, x)
-	_, err := r.Put(ctx, "sticky/other", strings.NewReader("replace"), domain.WriteOptions{OnConflict: "overwrite"})
+	_, err := r.Put(ctx, "sticky/other", strings.NewReader("replace"), domain.WriteOptions{Overwrite: true})
 	requireExecutionDenied(t, err)
 	if got := read(t, x.r, "sticky/other"); got != "private bytes" {
 		t.Fatal("failed sticky replacement changed content")
@@ -194,118 +193,13 @@ func TestExecutionStickyReplacementAndPublicMetadata(t *testing.T) {
 	}
 }
 
-func TestExecutionSessionRetainsIdentityAndExplicitOwnership(t *testing.T) {
-	x := executionFixture(t, false, false)
-	r := executionView(t, x)
-	uid, gid := 22001, 22002
-	opts := domain.WriteOptions{Ownership: &domain.Ownership{UID: &uid, GID: &gid, Mode: "0640"}}
-	put(t, r, "direct", "abc", opts)
-	assertKernelRights(t, x, "direct", 0640, uid, gid)
-	s, err := r.CreateSession("session", 3, opts, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Execution == nil || s.Execution.UID != executionUID {
-		t.Fatalf("session did not retain identity: %+v", s.Execution)
-	}
-	if _, err := x.r.PutSegment(ctx, s.ID, 0, strings.NewReader("abc")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := x.r.CommitSession(ctx, s.ID); err != nil {
-		t.Fatal(err)
-	}
-	assertKernelRights(t, x, "session", 0640, uid, gid)
-	if err := os.Mkdir(filepath.Join(x.data, "locked"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	s, err = r.CreateSession("locked/denied", 3, domain.WriteOptions{}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := x.r.PutSegment(ctx, s.ID, 0, strings.NewReader("abc")); err != nil {
-		t.Fatal(err)
-	}
-	_, err = x.r.CommitSession(ctx, s.ID)
-	requireExecutionDenied(t, err)
-	if _, err := os.Stat(filepath.Join(x.data, "locked/denied")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("privileged commit bypassed stored identity: %v", err)
-	}
-}
-
-func TestExecutionHistoricalReadUsesCurrentPermissions(t *testing.T) {
-	x := executionFixture(t, true, true)
-	put(t, x.r, "history", "old", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0644"}})
-	v, err := x.r.Snapshot("history", true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(t, x.r, "history", "new", domain.WriteOptions{OnConflict: "overwrite"})
-	r := executionView(t, x)
-	f, err := r.OpenVersion("history", v.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := io.ReadAll(f)
-	f.Close()
-	if err != nil || string(b) != "old" {
-		t.Fatalf("historical content %q %v", b, err)
-	}
-	if err := os.Chmod(filepath.Join(x.data, "history"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Versions("history"); !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("version metadata bypassed current read permission: %v", err)
-	}
-	f, err = r.OpenVersion("history", v.ID)
-	if f != nil {
-		f.Close()
-	}
-	requireExecutionDenied(t, err)
-}
-
-func TestExecutionRecursiveCopyDoesNotReadDeniedLeaf(t *testing.T) {
-	x := executionFixture(t, false, false)
-	if err := os.Mkdir(filepath.Join(x.data, "source"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	executionFile(t, x, "source/a-readable", 0644)
-	executionFile(t, x, "source/b-private", 0600)
-	r := executionView(t, x)
-	_, err := domain.Transfer(ctx, r, "source", r, "copy", false, domain.WriteOptions{})
-	requireExecutionDenied(t, err)
-	if _, err := os.Stat(filepath.Join(x.data, "copy/b-private")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("copy exposed denied leaf: %v", err)
-	}
-}
-
-func TestExecutionRecursiveRemoveUsesNamespaceQuarantineRights(t *testing.T) {
-	x := executionFixture(t, false, false)
-	if err := os.Mkdir(filepath.Join(x.data, "tree"), 0777); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(filepath.Join(x.data, "tree"), 0777); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(x.data, "tree/protected"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	executionFile(t, x, "tree/protected/file", 0644)
-	r := executionView(t, x)
-	if err := r.Remove("tree", true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(x.data, "tree")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("authorized namespace removal failed: %v", err)
-	}
-}
-
 func TestExecutionReplaceUsesNativeDirectoryPermissions(t *testing.T) {
-	x := executionFixture(t, false, false)
+	x := executionFixture(t)
 	executionFile(t, x, "readonly", 0444)
 	r := executionView(t, x)
 	// Linux permits replacement of a read-only inode through a writable parent.
 	// The replacement preserves ownership and permissions of the existing file.
-	put(t, r, "readonly", "replacement", domain.WriteOptions{OnConflict: "overwrite"})
+	put(t, r, "readonly", "replacement", domain.WriteOptions{Overwrite: true})
 	if got := read(t, r, "readonly"); got != "replacement" {
 		t.Fatal(got)
 	}
@@ -317,94 +211,5 @@ func TestExecutionReplaceUsesNativeDirectoryPermissions(t *testing.T) {
 	requireExecutionDenied(t, err)
 	if got := read(t, x.r, "readonly"); got != "replacement" {
 		t.Fatal("failed move changed source")
-	}
-}
-
-func TestExecutionVersionReadRecoversPublishedIdentity(t *testing.T) {
-	x := executionFixture(t, true, true)
-	original := put(t, x.r, "history", "old", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0644"}})
-	v, err := x.r.Snapshot("history", true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state := &failingState{State: x.state, fail: true}
-	x.r.State = state
-	r := executionView(t, x)
-	_, err = r.Put(ctx, "history", strings.NewReader("new"), domain.WriteOptions{OnConflict: "overwrite"})
-	if err == nil || !strings.Contains(err.Error(), "injected commit failure") {
-		t.Fatalf("publication failure not injected: %v", err)
-	}
-	state.fail = false
-	f, err := r.OpenVersion("history", v.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := io.ReadAll(f)
-	f.Close()
-	if err != nil || string(b) != "old" {
-		t.Fatalf("history after recovery: %q %v", b, err)
-	}
-	n, err := r.Stat("history")
-	if err != nil || n.ID != original.ID {
-		t.Fatalf("recovery lost identity: %+v %v", n, err)
-	}
-	if got := read(t, r, "history"); got != "new" {
-		t.Fatalf("recovery changed publication: %q", got)
-	}
-}
-
-func TestExecutionExplicitOwnershipForImplicitAndCopiedDirectories(t *testing.T) {
-	x := executionFixture(t, false, false)
-	r := executionView(t, x, executionGroup)
-	// A different owner with an actor-accessible group exercises privileged
-	// provisioning of private preparation plus actor-checked publication.
-	uid, gid := 22001, int(executionGroup)
-	opts := domain.WriteOptions{Ownership: &domain.Ownership{UID: &uid, GID: &gid, Mode: "0660", DirMode: "2770"}}
-	put(t, r, "implicit/nested/file", "abc", opts)
-	assertKernelRights(t, x, "implicit", 02770, uid, gid)
-	assertKernelRights(t, x, "implicit/nested", 02770, uid, gid)
-	assertKernelRights(t, x, "implicit/nested/file", 0660, uid, gid)
-	if _, err := domain.Transfer(ctx, r, "implicit", r, "copied", false, opts); err != nil {
-		t.Fatal(err)
-	}
-	assertKernelRights(t, x, "copied", 02770, uid, gid)
-	assertKernelRights(t, x, "copied/nested", 02770, uid, gid)
-	assertKernelRights(t, x, "copied/nested/file", 0660, uid, gid)
-}
-
-func TestExecutionHistoricalReadRejectsReplacementIdentity(t *testing.T) {
-	x := executionFixture(t, true, true)
-	original := put(t, x.r, "history", "original", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0644"}})
-	version, err := x.r.Snapshot("history", true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := x.files.Open("replacement", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString("replacement"); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	// Copying the visible identity xattr to a different inode must not grant its
-	// history. The durable identity claim binds the original device and inode.
-	if err := x.files.SetID(f, original.ID); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(x.data, "replacement"), filepath.Join(x.data, "history")); err != nil {
-		t.Fatal(err)
-	}
-	r := executionView(t, x)
-	f, err = r.OpenVersion("history", version.ID)
-	if f != nil {
-		f.Close()
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("replacement inherited unrelated history: %v", err)
 	}
 }

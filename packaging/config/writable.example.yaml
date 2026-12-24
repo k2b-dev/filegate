@@ -1,0 +1,45 @@
+root: /srv/filegate/cloud
+read_only: false
+staging_dir: /srv/filegate/private
+auth:
+  token_file: /etc/filegate/token
+server:
+  listen: 127.0.0.1:8080
+  public_url: https://files.example.org
+  allowed_origins: [https://app.example.org]
+  header_timeout: 10s
+  idle_timeout: 90s
+  shutdown_timeout: 1m
+  shutdown_cleanup: 0s
+  header_bytes: 65536
+execution: false
+workers: 32
+worker_timeout: 30s
+limits:
+  file_bytes: 10737418240
+  copy_bytes: 53687091200
+  json_bytes: 65536
+  uploads: 16
+  downloads: 64
+  scans: 4
+  streams: 4
+  mutations: 2
+  mutation_time: 1h
+  stream_entries: 1000000
+  takeover_timeout: 2s
+  entries: 100000
+  depth: 128
+  page: 100
+  max_page: 1000
+  search_hits: 1000
+  scan_time: 30s
+  transfer_idle: 5m
+  retry_after: 2
+  lease: 1m
+  max_lease: 5m
+tus:
+  enabled: true
+  cleanup: 5m
+  max_uploads: 100
+  max_bytes: 107374182400
+  lifetime: 24h

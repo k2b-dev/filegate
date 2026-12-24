@@ -2,46 +2,51 @@
 title: Development
 section: Reference
 order: 30
-description: Code ownership, persistence and verification for the root API.
+description: Locate the code that owns each guarantee and verify changes.
 ---
 
 # Development
 
-`domain` owns root operations, write publication, sessions, identities and
-versions. Its `Files` and `State` ports are implemented by `infra/filesystem`
-and `infra/pebble`. `adapter/http` owns wire parsing, bearer authentication and
-signed capabilities. `cli` loads static YAML and owns process lifecycle.
-`api/v1` exposes wire aliases and request envelopes; the SDKs follow this contract.
+The daemon opens one configured tree. The filesystem is the only inventory.
+A read-only service opens no staging area. A writable service pins a separate
+private directory on the same mount and holds an exclusive descriptor lock.
 
-Persisted state separates derived `i/GENERATION/PATH` index rows from durable
-`identity/`, `current/`, `v/`, `session/`, `done/`, `pending/` and `mutation/`
-records. A rebuild writes a fresh index generation and switches it only after
-success. Identity claims and version/session records survive. Recovery intents
-make filesystem publication and its later state update restartable.
+| Layer | Responsibility |
+| --- | --- |
+| `cli` | Strict YAML, service credentials, listeners, cleanup and shutdown |
+| `api/v1` and `adapter/http` | Wire types, validation, authentication, signed capabilities, CORS, deadlines and tus |
+| `domain` | Paths, bounded enumeration, publication, ownership, ACLs and upload coordination |
+| `infra/filesystem` | Descriptor-relative Linux operations, mount checks, POSIX ACLs and Unix workers |
+| `sdk/filegate` and `sdk/ts` | Backend clients and independent resumable transfer helpers |
 
-The filesystem adapter rejects symlink components and uses descriptor-relative
-Linux operations. Indexed files carry UUIDs in `user.filegate.id`; durable inode
-claims prevent copied attributes from transferring history. Public `Node.id`,
-`Version.fileId`, resolution and ID-based reads require `index && managed`;
-internal identities remain available for indexed unmanaged versioning.
-`RootInfo.stableIds` reports that computed capability. Per-root locks
-serialize publication and maintenance. Network bodies are staged before taking
-that lock. Cross-root transfers acquire both root locks in deterministic order.
+## Publication and recovery
 
-ID reads recover pending root changes before looking up the durable claim, then
-resolve, open and verify the descriptor under the same root lock. ID-issued
-download leases bind the resolved path and ID and recheck the opened descriptor;
-they never follow a move. Keep HTTP projections out of durable receipts and
-identity/history records.
+The daemon prepares metadata on a private inode, synchronizes it and atomically
+renames it. It then synchronizes the affected directories. The default uses
+`RENAME_NOREPLACE`. A failure after rename can leave an uncertain outcome.
+No database records success.
+
+A pending upload has one data inode and an atomic metadata record. PATCH
+synchronizes bytes before advancing the record. Recovery trims any unconfirmed
+tail and rejects missing confirmed bytes. Commit publishes that same inode.
+Per-ID coordination excludes concurrent cleanup, append and publication.
+Unrelated requests do not wait for that upload's network or disk I/O.
+
+## Verify the boundary
+
+Start with focused Go tests. Run `make test-linux` for distinct UID and ACL
+coverage in a disposable container. Use `make test-race` for concurrency.
+Reproduce directory and sparse file measurements with
+`go test -run '^$' -bench BenchmarkLive -benchmem -benchtime=10x ./integration`.
+These numbers measure local filesystem work and allocations per operation.
+
+After `make build`, run `npm ci` and `npm run build` in `sdk/ts`. From the
+repository root run the independent protocol and browser checks.
 
 ```sh
-make test
-make test-linux
-make test-race # Linux, CGO enabled for the race runtime
-make docs
+node sdk/ts/test/interop.mjs ./bin/filegate
+CHROME="$(command -v google-chrome)" node sdk/ts/test/browser.mjs ./bin/filegate
 ```
 
-Integration tests cover real Linux xattrs, copied identities, confined paths,
-rebuilds, version failure, metadata revision mapping, durable sessions and
-publication recovery. Test API changes through both SDKs. Keep the portable
-skill at `skills/filegate` identical to `docs-site/agent-skills/filegate`.
+Both start disposable daemons. The official tus client is a test dependency.
+Build Fibel with `make docs` after installing its locked dependencies.

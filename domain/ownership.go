@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"reflect"
+	"slices"
 	"strconv"
 )
 
@@ -39,14 +41,16 @@ func chmod(f *os.File, mode os.FileMode) error {
 	return verifyMode(f, mode)
 }
 
+var errVerification = fmt.Errorf("metadata verification failed: %w", os.ErrPermission)
+
 func verifyMode(f *os.File, mode os.FileMode) error {
 	st, e := f.Stat()
 	if e != nil {
-		return e
+		return errVerification
 	}
 	// Linux can silently clear setgid when the caller lacks group membership.
 	if UnixMode(st.Mode()) != UnixMode(mode) {
-		return fmt.Errorf("requested mode was not applied; check group membership and process privileges: %w", os.ErrPermission)
+		return errVerification
 	}
 	return nil
 }
@@ -72,13 +76,23 @@ func (r *Root) chown(f *os.File, uid, gid uint32) error {
 	}
 	st, e = f.Stat()
 	if e != nil {
-		return e
+		return errVerification
 	}
 	_, _, actualUID, actualGID, _ := r.Files.Identity(st)
 	if actualUID != uid || actualGID != gid {
-		return fmt.Errorf("requested ownership was not applied; check process privileges and NFS export policy: %w", os.ErrPermission)
+		return errVerification
 	}
 	return nil
+}
+
+// Group membership is required to retain setgid on Linux. Check before
+// changing public metadata, since the kernel can silently clear the bit.
+func (r *Root) canSetGroup(gid uint32) bool {
+	if id := r.execution; id != nil {
+		return id.GID == gid || slices.Contains(id.Groups, gid)
+	}
+	groups, err := os.Getgroups()
+	return os.Geteuid() == 0 || uint32(os.Getegid()) == gid || err == nil && slices.Contains(groups, int(gid))
 }
 
 func (r *Root) applyOwner(f *os.File, o *Ownership) error {
@@ -89,23 +103,36 @@ func (r *Root) applyOwner(f *os.File, o *Ownership) error {
 	if e != nil {
 		return e
 	}
-	if o.UID != nil {
-		if e = r.chown(f, uint32(*o.UID), uint32(*o.GID)); e != nil {
-			return e
-		}
+	if st.IsDir() && o.Mode != "" || !st.IsDir() && o.DirMode != "" {
+		return ErrInvalid
 	}
 	m := o.Mode
 	if st.IsDir() {
 		m = o.DirMode
 	}
-	if m != "" {
-		n, _ := strconv.ParseUint(m, 8, 32)
-		return r.chmod(f, FileMode(uint32(n)))
+	_, _, uid, gid, _ := r.Files.Identity(st)
+	change := o.UID != nil && (uid != uint32(*o.UID) || gid != uint32(*o.GID))
+	if o.GID != nil {
+		gid = uint32(*o.GID)
 	}
-	if st.IsDir() && o.UID != nil {
-		// Chown can clear special bits. An ownership-only update retains the
-		// directory's mode and its ACL mask, including an inherited setgid bit.
-		return r.chmod(f, st.Mode())
+	mode := st.Mode()
+	if m != "" {
+		bits, _ := strconv.ParseUint(m, 8, 32)
+		mode = FileMode(uint32(bits))
+	}
+	if mode&os.ModeSetgid != 0 && !r.canSetGroup(gid) {
+		return os.ErrPermission
+	}
+	if change {
+		if e = r.chown(f, uint32(*o.UID), gid); e != nil {
+			return e
+		}
+	}
+	if m != "" || change && st.IsDir() {
+		if e = r.chmod(f, mode); e != nil && change {
+			return ErrUncertain
+		}
+		return e
 	}
 	return nil
 }
@@ -120,18 +147,11 @@ func (r *Root) parentPermissions(p string) (os.FileInfo, ACL, error) {
 	if e != nil {
 		return nil, ACL{}, e
 	}
+	if !st.IsDir() {
+		return nil, ACL{}, ErrConflict
+	}
 	a, e := r.Files.GetACL(f, DefaultACL)
 	return st, a, e
-}
-
-// makeDirectory shares private preparation and publication with explicit Mkdir.
-// Callers already hold the root lock and have validated ownership options.
-func (r *Root) makeDirectory(p string, o *Ownership) error {
-	_, err := r.mkdir(p, DirectoryOptions{Ownership: o})
-	if errors.Is(err, ErrPathConflict) {
-		return os.ErrExist
-	}
-	return err
 }
 
 // preparePublication replaces staging metadata with destination metadata before
@@ -214,7 +234,19 @@ func (r *Root) preparePublication(p string, f *os.File, exists bool, o *Ownershi
 		n, _ := strconv.ParseUint(o.Mode, 8, 32)
 		mode = FileMode(uint32(n))
 	}
-	return r.chmod(f, mode)
+	if e := r.chmod(f, mode); e != nil {
+		return e
+	}
+	if !aclUnsupported {
+		got, e := r.Files.GetACL(f, AccessACL)
+		if e != nil {
+			return e
+		}
+		if !reflect.DeepEqual(got, aclWithMode(acl, mode)) {
+			return os.ErrPermission
+		}
+	}
+	return nil
 }
 
 func inheritACL(a ACL, mode os.FileMode) ACL {
@@ -287,16 +319,11 @@ func aclMode(a ACL) os.FileMode {
 }
 
 func (r *Root) SetOwnership(p string, o *Ownership) (Node, error) {
-	p, e := CleanPath(p)
+	p, e := r.mutable(p)
 	if e != nil {
 		return Node{}, e
 	}
 	if e = validateOwnership(o); e != nil {
-		return Node{}, e
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if e = r.guard(); e != nil {
 		return Node{}, e
 	}
 	f, e := r.openMetadata(p)
@@ -305,14 +332,17 @@ func (r *Root) SetOwnership(p string, o *Ownership) (Node, error) {
 	}
 	defer f.Close()
 	if e = r.applyOwner(f, o); e != nil {
+		if errors.Is(e, errVerification) {
+			return Node{}, ErrUncertain
+		}
 		return Node{}, e
 	}
 	if e = f.Sync(); e != nil {
-		return Node{}, e
+		return Node{}, ErrUncertain
 	}
-	n, e := r.node(p, true)
-	if e == nil {
-		e = r.indexNode(n)
+	n, e := r.describeFile(p, f)
+	if e != nil {
+		return Node{}, ErrUncertain
 	}
-	return n, e
+	return n, nil
 }

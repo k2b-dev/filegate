@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"reflect"
 	"strconv"
 	"syscall"
 )
 
+var ErrDirectoryPublish = fmt.Errorf("directory publication requires write access to the prepared directory and its parent: %w", os.ErrPermission)
 var ErrCrossDevice = errors.New("root staging and target must be on the same filesystem")
 
 type DirectoryACLs struct {
@@ -28,6 +30,9 @@ func (r *Root) Mkdir(p string, o DirectoryOptions) (Node, error) {
 	if e != nil {
 		return Node{}, e
 	}
+	if o.Ownership != nil && o.Ownership.Mode != "" {
+		return Node{}, ErrInvalid
+	}
 	if e = validateOwnership(o.Ownership); e != nil {
 		return Node{}, e
 	}
@@ -44,87 +49,74 @@ func (r *Root) Mkdir(p string, o DirectoryOptions) (Node, error) {
 			}
 		}
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.mkdir(p, o)
+	if r.Config.ReadOnly {
+		return Node{}, ErrDisabled
+	}
+	st, err := r.mkdir(p, o, nil)
+	if err != nil {
+		return Node{}, err
+	}
+	return r.describe(p, st), nil
 }
 
-func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
-	if e := r.guard(); e != nil {
-		return Node{}, e
-	}
+func (r *Root) mkdir(p string, o DirectoryOptions, expectedParent os.FileInfo) (os.FileInfo, error) {
 	if _, e := r.Files.Stat(p); e == nil {
-		return Node{}, ErrPathConflict
+		return nil, ErrPathConflict
 	} else if !errors.Is(e, os.ErrNotExist) {
-		return Node{}, e
+		return nil, e
 	}
 	parent, inherited, e := r.parentPermissions(p)
 	aclUnsupported := errors.Is(e, ErrACLUnsupported)
 	if e != nil && !aclUnsupported {
-		return Node{}, e
+		return nil, e
+	}
+	if expectedParent != nil && (parent == nil || !os.SameFile(parent, expectedParent)) {
+		return nil, ErrConflict
 	}
 	if parent == nil || !parent.IsDir() {
-		return Node{}, fmt.Errorf("%w: parent must be an existing directory", ErrInvalid)
+		return nil, fmt.Errorf("%w: parent must be an existing directory", ErrInvalid)
 	}
 	if aclUnsupported && o.ACL != nil && (o.ACL.Access != nil || o.ACL.Default != nil) {
-		return Node{}, ErrACLUnsupported
+		return nil, ErrACLUnsupported
 	}
-	temp := ".filegate/staging/" + newID()
+	temp := stage + "tmp-" + newID()
 	if e = r.Files.Mkdir(temp, 0700); e != nil {
-		return Node{}, e
+		return nil, e
 	}
 	// The private ancestor protects the directory even after its final ownership
 	// and mode are installed. Cleanup is deliberately nonrecursive.
-	defer r.Files.Remove(temp, false)
+	defer r.Files.Remove(temp)
 	f, e := r.Files.Open(temp, os.O_RDONLY, 0)
 	if e != nil {
-		return Node{}, e
+		return nil, e
 	}
 	defer f.Close()
 	if e = r.prepareDirectory(f, parent, inherited, aclUnsupported, o); e != nil {
-		return Node{}, e
+		return nil, e
 	}
-	id := ""
-	if r.Config.Index {
-		id = newID()
-		if e = r.Files.SetID(f, id); e != nil {
-			return Node{}, e
-		}
-	}
-	if e = f.Sync(); e != nil {
-		return Node{}, e
+	if e = r.Files.SyncFile(f); e != nil {
+		return nil, e
 	}
 	st, e := f.Stat()
 	if e != nil {
-		return Node{}, e
+		return nil, e
 	}
-	dev, ino, uid, gid, _ := r.Files.Identity(st)
-	n := Node{Root: r.Config.Name, Path: p, ID: id, Directory: true,
-		Modified: st.ModTime().UTC(), Mode: fmt.Sprintf("%04o", UnixMode(st.Mode())), UID: uid, GID: gid}
-	rec := publication{Path: p, Temp: temp, Node: n, Claim: claim{Device: dev, Inode: ino, Path: p}}
-	if r.Config.Managed {
-		rec.WriteGeneration = newID()
+	if e = r.samePath(path.Dir(p), parent); e != nil {
+		return nil, e
 	}
-	key := "pending/" + newID()
-	if e = r.State.Put(key, rec); e != nil {
-		return Node{}, e
-	}
-	r.needsRecovery = true
 	if e = r.Files.Rename(temp, p, false); e != nil {
 		if errors.Is(e, os.ErrExist) {
-			return Node{}, r.classifyPathConflict(p, e)
+			return nil, r.classifyPathConflict(p, e)
+		}
+		if errors.Is(e, os.ErrPermission) {
+			return nil, ErrDirectoryPublish
 		}
 		if errors.Is(e, syscall.EXDEV) {
-			return Node{}, ErrCrossDevice
+			return nil, ErrCrossDevice
 		}
-		return Node{}, e
+		return nil, e
 	}
-	if e = r.finishPublication(key, rec); e != nil {
-		return Node{}, e
-	}
-	r.needsRecovery = false
-	r.invalidateStats()
-	return n, nil
+	return st, nil
 }
 
 func (r *Root) prepareDirectory(f *os.File, parent os.FileInfo, inherited ACL, aclUnsupported bool, o DirectoryOptions) error {

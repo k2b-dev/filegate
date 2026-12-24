@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +14,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/k2b-dev/filegate/v7/domain"
-	sdk "github.com/k2b-dev/filegate/v7/sdk/filegate"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"golang.org/x/sys/unix"
 )
 
@@ -73,209 +71,6 @@ func assertACL(t *testing.T, r *domain.Root, p string, scope domain.ACLScope, wa
 	}
 }
 
-func TestACLInheritanceAcrossCreationPaths(t *testing.T) {
-	x := setup(t, false, false)
-	uid, gid := os.Getuid(), os.Getgid()
-	if _, err := x.r.Mkdir("shared", domain.DirectoryOptions{Ownership: &domain.Ownership{UID: &uid, GID: &gid, DirMode: "2770"}}); err != nil {
-		t.Fatal(err)
-	}
-	inherited := setACL(t, x.r, "shared", domain.DefaultACL, sharedACL())
-	assertKernelRights(t, x, "shared", 02770, uid, gid)
-	put(t, x.r, "shared/direct", "direct", domain.WriteOptions{})
-	session, err := x.r.CreateSession("shared/resumable", 3, domain.WriteOptions{}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = x.r.PutSegment(ctx, session.ID, 0, strings.NewReader("abc")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = x.r.CommitSession(ctx, session.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = x.r.Mkdir("shared/child", domain.DirectoryOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	put(t, x.r, "shared/implicit/deep/file", "implicit", domain.WriteOptions{})
-	for _, p := range []string{"shared/direct", "shared/resumable", "shared/implicit/deep/file"} {
-		assertKernelRights(t, x, p, 0660, uid, gid)
-	}
-	for _, p := range []string{"shared/child", "shared/implicit", "shared/implicit/deep"} {
-		assertKernelRights(t, x, p, 02770, uid, gid)
-		assertACL(t, x.r, p, domain.DefaultACL, inherited)
-	}
-	if _, err = x.r.SetOwnership("shared", &domain.Ownership{UID: &uid, GID: &gid}); err != nil {
-		t.Fatal(err)
-	}
-	assertKernelRights(t, x, "shared", 02770, uid, gid)
-	if err = x.r.ClearDefaultACL("shared"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := x.r.GetACL("shared", domain.DefaultACL)
-	if err != nil || len(got.Entries) != 0 {
-		t.Fatalf("clear default ACL: %+v %v", got, err)
-	}
-	assertACL(t, x.r, "shared/child", domain.DefaultACL, inherited)
-	assertKernelRights(t, x, "shared/direct", 0660, uid, gid)
-}
-
-func TestACLOverwriteRestoreMoveAndCopy(t *testing.T) {
-	x := setup(t, true, true)
-	uid, gid := os.Getuid(), os.Getgid()
-	put(t, x.r, "program", "old", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0750"}})
-	original := setACL(t, x.r, "program", domain.AccessACL, namedACL(uint32(uid+123)))
-	version, err := x.r.Snapshot("program", true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	put(t, x.r, "program", "new", domain.WriteOptions{OnConflict: "overwrite"})
-	assertACL(t, x.r, "program", domain.AccessACL, original)
-	assertKernelRights(t, x, "program", 0750, uid, gid)
-	currentACL := namedACL(uint32(uid + 456))
-	current := setACL(t, x.r, "program", domain.AccessACL, currentACL)
-	if _, err = x.r.Restore("program", version.ID); err != nil {
-		t.Fatal(err)
-	}
-	if got := read(t, x.r, "program"); got != "old" {
-		t.Fatalf("restore content: %q", got)
-	}
-	assertACL(t, x.r, "program", domain.AccessACL, current)
-	assertKernelRights(t, x, "program", 0750, uid, gid)
-	if _, err = x.r.Mkdir("target", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "2770"}}); err != nil {
-		t.Fatal(err)
-	}
-	setACL(t, x.r, "target", domain.DefaultACL, sharedACL())
-	if _, err = x.r.Move("program", "target/moved"); err != nil {
-		t.Fatal(err)
-	}
-	assertACL(t, x.r, "target/moved", domain.AccessACL, current)
-	assertKernelRights(t, x, "target/moved", 0750, uid, gid)
-	if _, err = domain.Transfer(ctx, x.r, "target/moved", x.r, "target/copied", false, domain.WriteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	assertKernelRights(t, x, "target/copied", 0660, uid, gid)
-	copied, err := x.r.GetACL("target/copied", domain.AccessACL)
-	if err != nil || len(copied.Entries) != 3 {
-		t.Fatalf("copy retained source named ACL: %+v %v", copied, err)
-	}
-	put(t, x.r, "source/sub/file", "tree", domain.WriteOptions{})
-	if _, err = domain.Transfer(ctx, x.r, "source", x.r, "target/tree", false, domain.WriteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	assertKernelRights(t, x, "target/tree", 02770, uid, gid)
-	assertKernelRights(t, x, "target/tree/sub", 02770, uid, gid)
-	assertKernelRights(t, x, "target/tree/sub/file", 0660, uid, gid)
-	// Explicit chmod changes the ACL mask, but must retain the named entries.
-	if _, err = x.r.SetOwnership("target/moved", &domain.Ownership{Mode: "0640"}); err != nil {
-		t.Fatal(err)
-	}
-	changed, err := x.r.GetACL("target/moved", domain.AccessACL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, entry := range changed.Entries {
-		if entry.Tag == domain.ACLUser && entry.ID != nil && *entry.ID == uint32(uid+456) {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("chmod discarded named ACL: %+v", changed)
-	}
-	assertKernelRights(t, x, "target/moved", 0640, uid, gid)
-}
-
-func TestACLStagingDoesNotLeakIntoPublishedFile(t *testing.T) {
-	x := setup(t, false, false)
-	stage, err := x.files.Open(".filegate/staging", os.O_RDONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stage.Close()
-	if err = x.files.SetACL(stage, domain.DefaultACL, namedACL(uint32(os.Getuid()+123))); errors.Is(err, domain.ErrACLUnsupported) {
-		t.Skip(err)
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	put(t, x.r, "plain", "plain", domain.WriteOptions{})
-	acl, err := x.r.GetACL("plain", domain.AccessACL)
-	if err != nil || len(acl.Entries) != 3 {
-		t.Fatalf("private staging ACL leaked: %+v %v", acl, err)
-	}
-	assertKernelRights(t, x, "plain", 0644, os.Getuid(), os.Getgid())
-}
-
-func TestACLHTTPDirectAndResumableOwnership(t *testing.T) {
-	x, _, client := server(t)
-	r := client.Root("test")
-	uid, gid := os.Getuid(), os.Getgid()
-	if _, err := r.Mkdir(ctx, "shared", domain.DirectoryOptions{Ownership: &domain.Ownership{UID: &uid, GID: &gid, DirMode: "2770"}}); err != nil {
-		t.Fatal(err)
-	}
-	acl, err := r.SetACL(ctx, "shared", sdk.DefaultACL, sharedACL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := r.GetACL(ctx, "shared", sdk.DefaultACL)
-	if err != nil || !reflect.DeepEqual(acl, got) {
-		t.Fatalf("HTTP ACL round trip: %+v %v", got, err)
-	}
-	if os.Geteuid() == 0 {
-		uid, gid = 41006, 42006
-	}
-	owner := &domain.Ownership{UID: &uid, GID: &gid, Mode: "0640", DirMode: "2770"}
-	// Minted ownership and metadata must not be replaceable by upload URL parameters.
-	upload, err := r.DirectUpload(ctx, "shared/direct", 3, domain.WriteOptions{Ownership: owner, Metadata: domain.Metadata{"message": "bound direct"}}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequest("PUT", upload.URL+"?mode=0777&uid=12345&gid=12345", strings.NewReader("abc"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("direct upload: %s %s", resp.Status, body)
-	}
-	session, err := r.CreateSession(ctx, "shared/resumable", 3, domain.WriteOptions{Ownership: owner, Metadata: domain.Metadata{"message": "bound session"}}, sdk.SessionCreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	direct := sdk.DirectSession{URL: session.Lease.URL + "?mode=0777&uid=12345&gid=12345"}
-	if _, err = direct.Put(ctx, 0, strings.NewReader("abc")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = r.CommitSession(ctx, session.Session.ID); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{"shared/direct", "shared/resumable"} {
-		assertKernelRights(t, x, p, 0640, uid, gid)
-		if _, err = r.Put(ctx, p, strings.NewReader("new"), 3, domain.WriteOptions{OnConflict: "overwrite"}); err != nil {
-			t.Fatal(err)
-		}
-		assertKernelRights(t, x, p, 0640, uid, gid)
-		versions, err := r.Versions(ctx, p)
-		message := "bound direct"
-		if p == "shared/resumable" {
-			message = "bound session"
-		}
-		if err != nil || len(versions) != 1 || versions[0].Metadata["message"] != message {
-			t.Fatalf("bound metadata for %s: %+v %v", p, versions, err)
-		}
-	}
-	if err = r.ClearDefaultACL(ctx, "shared"); err != nil {
-		t.Fatal(err)
-	}
-	got, err = r.GetACL(ctx, "shared", sdk.DefaultACL)
-	if err != nil || len(got.Entries) != 0 {
-		t.Fatalf("HTTP clear default: %+v %v", got, err)
-	}
-}
-
 // This child process runs under kernel credentials selected by the parent test.
 func TestACLExternalProcess(t *testing.T) {
 	action := os.Getenv("FILEGATE_ACL_TEST_ACTION")
@@ -318,7 +113,7 @@ func TestACLExternalWritersAndSetgidInheritance(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root to test distinct Unix users and groups")
 	}
-	x := setup(t, false, false)
+	x := setup(t)
 	// Make only this fixture's ancestors traversable for the test identities.
 	for _, p := range []string{filepath.Dir(filepath.Dir(x.data)), filepath.Dir(x.data), x.data} {
 		if err := os.Chmod(p, 0755); err != nil {
@@ -398,15 +193,17 @@ func TestACLExternalWritersAndSetgidInheritance(t *testing.T) {
 	masked.Entries[3].Permissions = "rw-"
 	setACL(t, x.r, "named", domain.AccessACL, masked)
 	run("append", "named", namedID, 42005, nil, false)
-	put(t, x.r, "named", "replacement", domain.WriteOptions{OnConflict: "overwrite"})
+	put(t, x.r, "named", "replacement", domain.WriteOptions{Overwrite: true})
 	run("append", "named", namedID, 42005, nil, false)
 	masked.Entries[3].Permissions = "r--"
 	setACL(t, x.r, "named", domain.AccessACL, masked)
-	put(t, x.r, "named", "replacement", domain.WriteOptions{OnConflict: "overwrite"})
+	put(t, x.r, "named", "replacement", domain.WriteOptions{Overwrite: true})
 	run("append", "named", namedID, 42005, nil, true)
 
 	// Mode-only writes retain foreign ownership instead of reverting to the daemon.
-	put(t, x.r, "shared/explicit", "mode change", domain.WriteOptions{OnConflict: "overwrite", Ownership: &domain.Ownership{Mode: "0600"}})
+	if _, e := x.r.SetOwnership("shared/explicit", &domain.Ownership{Mode: "0600"}); e != nil {
+		t.Fatal(e)
+	}
 	assertKernelRights(t, x, "shared/explicit", 0600, explicitUID, explicitGID)
 	// Access ACL updates on a parent do not rewrite executable children.
 	put(t, x.r, "shared/program", "program", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0750"}})
@@ -441,11 +238,11 @@ func (f failingACLFiles) SetACL(file *os.File, scope domain.ACLScope, acl domain
 func TestACLPublishFailurePreservesExistingFile(t *testing.T) {
 	for _, failure := range []error{domain.ErrACLUnsupported, os.ErrPermission} {
 		t.Run(failure.Error(), func(t *testing.T) {
-			x := setup(t, false, false)
+			x := setup(t)
 			put(t, x.r, "original", "keep", domain.WriteOptions{})
 			original := setACL(t, x.r, "original", domain.AccessACL, namedACL(uint32(os.Getuid()+123)))
 			x.r.Files = failingACLFiles{Files: x.files, failure: failure}
-			if _, err := x.r.Put(ctx, "original", strings.NewReader("replacement"), domain.WriteOptions{OnConflict: "overwrite"}); !errors.Is(err, failure) {
+			if _, err := x.r.Put(ctx, "original", strings.NewReader("replacement"), domain.WriteOptions{Overwrite: true}); !errors.Is(err, failure) {
 				t.Fatalf("ACL failure was ignored: %v", err)
 			}
 			x.r.Files = x.files
@@ -460,7 +257,7 @@ func TestACLPublishFailurePreservesExistingFile(t *testing.T) {
 func TestACLReplacementDropsFilePrivilegeBits(t *testing.T) {
 	for _, special := range []uint32{04755, 02755} {
 		t.Run(fmt.Sprintf("%04o", special), func(t *testing.T) {
-			x := setup(t, true, true)
+			x := setup(t)
 			put(t, x.r, "program", "old", domain.WriteOptions{})
 			setACL(t, x.r, "program", domain.AccessACL, namedACL(uint32(os.Getuid()+123)))
 			full := filepath.Join(x.data, "program")
@@ -472,24 +269,10 @@ func TestACLReplacementDropsFilePrivilegeBits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			version, err := x.r.Snapshot("program", true, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			put(t, x.r, "program", "new", domain.WriteOptions{OnConflict: "overwrite"})
+			put(t, x.r, "program", "new", domain.WriteOptions{Overwrite: true})
 			assertKernelRights(t, x, "program", 0755, os.Getuid(), os.Getgid())
 			assertACL(t, x.r, "program", domain.AccessACL, original)
-			if err = unix.Chmod(full, special); err != nil {
-				t.Fatal(err)
-			}
-			if _, err = x.r.Restore("program", version.ID); err != nil {
-				t.Fatal(err)
-			}
-			assertKernelRights(t, x, "program", 0755, os.Getuid(), os.Getgid())
-			assertACL(t, x.r, "program", domain.AccessACL, original)
-			if got := read(t, x.r, "program"); got != "old" {
-				t.Fatalf("restore content: %q", got)
-			}
+
 		})
 	}
 }
@@ -502,16 +285,20 @@ type unavailableACLFiles struct {
 func (f unavailableACLFiles) GetACL(*os.File, domain.ACLScope) (domain.ACL, error) {
 	return domain.ACL{}, f.failure
 }
+
 func (f unavailableACLFiles) SetACL(*os.File, domain.ACLScope, domain.ACL) error { return f.failure }
 func (f unavailableACLFiles) ClearDefaultACL(*os.File) error                     { return f.failure }
 
 func TestACLUnsupportedAllowsOnlyOrdinaryFileOperations(t *testing.T) {
-	x := setup(t, false, false)
+	x := setup(t)
 	x.r.Files = unavailableACLFiles{Files: x.files, failure: domain.ErrACLUnsupported}
-	put(t, x.r, "nested/file", "plain", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0640", DirMode: "0700"}})
+	if _, err := x.r.Mkdir("nested", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "0700"}}); err != nil {
+		t.Fatal(err)
+	}
+	put(t, x.r, "nested/file", "plain", domain.WriteOptions{Ownership: &domain.Ownership{Mode: "0640"}})
 	assertKernelRights(t, x, "nested/file", 0640, os.Getuid(), os.Getgid())
 	assertKernelRights(t, x, "nested", 0700, os.Getuid(), os.Getgid())
-	put(t, x.r, "nested/file", "replacement", domain.WriteOptions{OnConflict: "overwrite"})
+	put(t, x.r, "nested/file", "replacement", domain.WriteOptions{Overwrite: true})
 	assertKernelRights(t, x, "nested/file", 0640, os.Getuid(), os.Getgid())
 	if _, err := x.r.Mkdir("directory", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "2770"}}); err != nil {
 		t.Fatal(err)
@@ -529,11 +316,11 @@ func TestACLUnsupportedAllowsOnlyOrdinaryFileOperations(t *testing.T) {
 }
 
 func TestACLReadPermissionFailureDoesNotFallBackToModes(t *testing.T) {
-	x := setup(t, false, false)
+	x := setup(t)
 	put(t, x.r, "existing", "keep", domain.WriteOptions{})
 	x.r.Files = unavailableACLFiles{Files: x.files, failure: os.ErrPermission}
 	for _, p := range []string{"new", "existing"} {
-		if _, err := x.r.Put(ctx, p, strings.NewReader("replacement"), domain.WriteOptions{OnConflict: "overwrite"}); !errors.Is(err, os.ErrPermission) {
+		if _, err := x.r.Put(ctx, p, strings.NewReader("replacement"), domain.WriteOptions{Overwrite: true}); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("ACL read permission error for %s: %v", p, err)
 		}
 	}
@@ -562,17 +349,21 @@ func (f recordingMkdirFiles) Mkdir(p string, mode os.FileMode) error {
 }
 
 func TestACLPrivateDirectoriesAreCreatedPrivate(t *testing.T) {
-	x := setup(t, false, false)
-	setACL(t, x.r, ".", domain.DefaultACL, sharedACL())
+	x := setup(t)
+
 	modes := map[string]os.FileMode{}
 	x.r.Files = recordingMkdirFiles{Files: x.files, modes: modes}
 	if _, err := x.r.Mkdir("private", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "0700"}}); err != nil {
 		t.Fatal(err)
 	}
-	put(t, x.r, "implicit/deep/file", "private", domain.WriteOptions{Ownership: &domain.Ownership{DirMode: "0700"}})
+	for _, p := range []string{"implicit", "implicit/deep"} {
+		if _, err := x.r.Mkdir(p, domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "0700"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	staged := 0
 	for p, mode := range modes {
-		if !strings.HasPrefix(p, ".filegate/staging/") {
+		if !strings.HasPrefix(p, ".filegate/filegate-v8/") {
 			t.Fatalf("directory created outside private preparation: %s", p)
 		}
 		staged++
@@ -600,7 +391,7 @@ func (f mappedCreationFiles) Open(p string, flags int, mode os.FileMode) (*os.Fi
 	if err != nil {
 		return nil, err
 	}
-	if flags&os.O_CREATE != 0 && strings.HasPrefix(p, ".filegate/staging/") {
+	if flags&os.O_CREATE != 0 && strings.HasPrefix(p, ".filegate/filegate-v8/") {
 		if err = file.Chown(f.uid, f.gid); err != nil {
 			file.Close()
 			return nil, err
@@ -613,7 +404,7 @@ func TestACLMappedCreationOwnershipIsRespected(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root to model filesystem ownership mapping")
 	}
-	x := setup(t, false, false)
+	x := setup(t)
 	mappedUID, mappedGID := 41007, 42007
 	x.r.Files = mappedCreationFiles{Files: x.files, uid: mappedUID, gid: mappedGID}
 	put(t, x.r, "mapped", "mapped", domain.WriteOptions{})

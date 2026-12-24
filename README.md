@@ -1,44 +1,47 @@
 # Filegate
 
-Filegate exposes ordinary Linux directories through a root-scoped HTTP API.
-Run one Go binary as a systemd service. Use its CLI for administration and
-its TypeScript or Go client from your application backend.
+Filegate exposes **one Linux directory over HTTP**. A trusted backend can list
+files, stream byte ranges, manage entries and provision directories with Unix
+ownership and POSIX ACLs. The same directory can also be exported over NFS.
+Each request reads the live filesystem.
 
-- Independent named roots; no overlapping directory trees.
-- Optional metadata index, updated by API writes and an explicit rebuild.
-- Stable identities for files and directories on indexed, managed roots,
-  with current-path resolution and content/download access by ID.
-- Optional version history on indexed roots: cooldown, manual snapshots,
-  pinned versions, bounded JSON metadata, calendar retention.
-- Short-lived direct transfer leases and resumable upload sessions with
-  backend-controlled publication and durable completion receipts.
-- Directory creation with Unix ownership, setgid and POSIX access/default ACLs
-  in one request.
-- Optional backend-bound Unix execution identities for file operations and direct
-  transfers; requires explicit root-service configuration.
-- Sorted, filtered cursor browsing and directory observations with completeness.
-- Live Unix-scoped search and independent source/destination execution for transfers.
-- Conditional publication on roots written exclusively through Filegate.
-- Historical copies, atomic directory-copy publication and recoverable cross-root moves.
-- Bounded thumbnails and ZIP selection downloads.
-- Dashboard metadata through the API.
+**Development branch for v8.** The configuration and clients have changed.
+Read the [manual migration guide](docs-site/docs/en/upgrade.md) before switching
+an existing installation. Keep your v7 backup, including private data.
 
-The application authenticates users and authorizes their file access. Filegate
-addresses files by root name and relative path, or by root name and stable ID for
-supported reads, with optional numeric ownership.
-A root without an index reads the filesystem directly and requires no xattrs.
-Indexed roots require readable and writable `user.filegate.id` xattrs. Public IDs
-are available only when the root also has `managed: true`; check its `stableIds`
-capability. IDs survive same-root API moves, content replacement, index rebuilds
-and restarts. Newly assigned IDs use UUIDv7. Store the root name with the ID.
-Version snapshots use reflinks when available and byte copies otherwise.
+## Try it on Linux
 
-## Install a Linux package
+Run `make build` from the checkout. Point `bin/filegate serve --config conf.yaml`
+at a YAML file like this one. Create the directory and supply a private token
+file outside it before starting.
 
-Download the package from [GitHub Releases](https://github.com/k2b-dev/filegate/releases)
-and install it with your system's package manager. Packages include the CLI,
-`filegate.service`, a service account and an example configuration at
-`/etc/filegate/conf.yaml`.
+```yaml
+root: /srv/filegate/cloud
+read_only: true
+auth:
+  token_file: /etc/filegate/token
+```
+
+Follow [the first run](docs-site/docs/en/getting-started.md) for a disposable
+example. The default listener is `127.0.0.1:8080`. No database or private
+directory is needed for read-only access. Writes require a service-owned
+staging directory on the same mount, outside the visible tree.
+
+Your application owns authorization. It can issue short-lived signed links
+for direct GET, HEAD and PUT. Optional tus 1.0 uploads resume across restarts
+and stay private until an authorized backend commits them. External changes
+can replace a path at any time. Filegate provides no cross-writer locks,
+stable file IDs, snapshots or index.
+
+- [Configuration](docs-site/docs/en/configuration.md) and [security](docs-site/docs/en/security.md)
+- [HTTP API](docs-site/docs/en/http-api.md) and [permissions](docs-site/docs/en/permissions.md)
+- [TypeScript](docs-site/docs/en/ts-sdk.md) and [Go](docs-site/docs/en/go-sdk.md)
+- [Development and tests](docs-site/docs/en/development/architecture.md)
+
+## Previously published packages
+
+These packages use the legacy API. Build from this checkout for the new contract.
+
 
 The commands below install **v7.1.0**.
 For ARM64 systems, replace `amd64` with `arm64` in both the URL and filename.
@@ -56,59 +59,3 @@ sudo apt install ./filegate_linux_amd64.deb
 curl -fLO https://github.com/k2b-dev/filegate/releases/download/v7.1.0/filegate_linux_amd64.rpm
 sudo dnf install ./filegate_linux_amd64.rpm
 ```
-
-The service starts after you configure storage and credentials and enable it
-with systemd. For upgrades, stop it with `sudo systemctl stop filegate` before
-installing the replacement package.
-
-## Run
-
-Follow the [setup guide](https://filegate.dev/docs/en/getting-started) to configure
-storage and credentials. Create the data roots and a private token file containing
-at least 32 random characters. Keep the state directory outside all roots.
-
-```sh
-sudo -u filegate filegate validate --config /etc/filegate/conf.yaml
-sudo systemctl enable --now filegate
-sudo -u filegate filegate roots
-```
-
-Configuration changes require a restart. Administrative commands call the
-running daemon; they never open its state database. Only the daemon writes state.
-
-## Integrate
-
-```ts
-import { Filegate } from "@k2b/filegate";
-
-const files = new Filegate({
-  baseUrl: process.env.FILEGATE_URL!,
-  token: process.env.FILEGATE_TOKEN!,
-});
-const upload = await files.root("documents").directUpload("homes/alex/notes.txt", 5, {
-  metadata: { message: "First draft" },
-});
-// Return upload.url to the authorized browser. It sends exactly 5 bytes by PUT.
-```
-
-See [documentation](https://filegate.dev/docs/en/), [Go client](sdk/filegate),
-and the portable [Filegate skill](skills/filegate/SKILL.md).
-
-Clients upgrading from indexed-only IDs must check `RootInfo.stableIds`.
-Unmanaged roots omit `Node.id` and `Version.fileId` and reject ID resolution and
-reads; path-based access and version history remain available. Enable `managed`
-only for roots written exclusively through Filegate. Existing stored identities
-are retained. See [stable IDs and migration](https://filegate.dev/docs/en/stable-ids).
-
-## Develop
-
-```sh
-make test                 # native Go, SDK tests and builds
-make test-linux           # Linux filesystem and HTTP integration tests in Docker
-make test-race            # on Linux: Go race suite
-make docs                # Fibel typecheck and production build
-```
-
-The daemon requires Linux; SDKs and configuration validation also build elsewhere.
-No external database is required. Back up roots, xattrs, private version blobs,
-and `state_dir` together while the daemon is stopped.

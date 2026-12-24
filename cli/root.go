@@ -1,13 +1,12 @@
 package cli
 
 import (
-	"bytes"
 	"fmt"
-	"github.com/spf13/cobra"
 	"io"
+	"net"
 	"net/http"
-	"net/url"
-	"time"
+
+	"github.com/spf13/cobra"
 )
 
 var Version = "development"
@@ -15,16 +14,17 @@ var Version = "development"
 func Execute() error { return NewRootCmd().Execute() }
 func NewRootCmd() *cobra.Command {
 	var config string
-	cmd := &cobra.Command{Use: "filegate", Short: "Root-scoped Linux file gateway", SilenceUsage: true, SilenceErrors: true}
+	cmd := &cobra.Command{Use: "filegate", Short: "Single-directory Linux file gateway", SilenceUsage: true, SilenceErrors: true}
+	cmd.CompletionOptions.DisableDefaultCmd = true
 	cmd.PersistentFlags().StringVar(&config, "config", "/etc/filegate/conf.yaml", "Static YAML configuration")
-	cmd.AddCommand(&cobra.Command{Use: "serve", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd.AddCommand(&cobra.Command{Use: "serve", Short: "Serve the configured directory over HTTP", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		c, e := LoadConfig(config)
 		if e != nil {
 			return e
 		}
 		return serve(cmd.Context(), c)
 	}})
-	cmd.AddCommand(&cobra.Command{Use: "validate", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd.AddCommand(&cobra.Command{Use: "validate", Short: "Check the configuration, paths and token", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		c, e := LoadConfig(config)
 		if e == nil {
 			_, e = c.token()
@@ -34,47 +34,39 @@ func NewRootCmd() *cobra.Command {
 		}
 		return e
 	}})
-	for _, item := range []struct {
-		name, method, endpoint string
-		root                   bool
-	}{{"status", "GET", "/v1/system", false}, {"roots", "GET", "/v1/roots", false}, {"rebuild ROOT", "POST", "/index/rebuild", true}, {"prune ROOT", "POST", "/versions/prune", true}, {"stats ROOT", "POST", "/stats/refresh", true}} {
-		item := item
-		args := cobra.NoArgs
-		if item.root {
-			args = cobra.ExactArgs(1)
-		}
-		cmd.AddCommand(&cobra.Command{Use: item.name, Args: args, RunE: func(cmd *cobra.Command, args []string) error {
-			c, e := LoadConfig(config)
-			if e != nil {
-				return e
-			}
-			token, e := c.token()
-			if e != nil {
-				return e
-			}
-			endpoint := item.endpoint
-			if item.root {
-				endpoint = "/v1/roots/" + url.PathEscape(args[0]) + endpoint
-			}
-			u := c.Server.PublicURL + endpoint
-			req, e := http.NewRequestWithContext(cmd.Context(), item.method, u, bytes.NewReader(nil))
-			if e != nil {
-				return e
-			}
-			req.Header.Set("Authorization", "Bearer "+token)
-			client := &http.Client{Timeout: 30 * time.Minute}
-			resp, e := client.Do(req)
-			if e != nil {
-				return e
-			}
-			defer resp.Body.Close()
-			_, e = io.Copy(cmd.OutOrStdout(), resp.Body)
-			if e == nil && resp.StatusCode >= 300 {
-				e = fmt.Errorf("daemon returned %s", resp.Status)
-			}
+	cmd.AddCommand(&cobra.Command{Use: "status", Short: "Show daemon version and enabled features", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		c, e := LoadConfig(config)
+		if e != nil {
 			return e
-		}})
-	}
-	cmd.AddCommand(&cobra.Command{Use: "version", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, _ []string) { fmt.Fprintln(cmd.OutOrStdout(), Version) }})
+		}
+		token, e := c.token()
+		if e != nil {
+			return e
+		}
+		host, port, _ := net.SplitHostPort(c.Server.Listen)
+		if host == "" || host == "0.0.0.0" {
+			host = "127.0.0.1"
+		} else if host == "::" {
+			host = "::1"
+		}
+		u := "http://" + net.JoinHostPort(host, port) + "/v1/system"
+		req, e := http.NewRequestWithContext(cmd.Context(), "GET", u, nil)
+		if e != nil {
+			return e
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: c.Server.HeaderTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, e := client.Do(req)
+		if e != nil {
+			return e
+		}
+		defer resp.Body.Close()
+		_, e = io.Copy(cmd.OutOrStdout(), resp.Body)
+		if e == nil && resp.StatusCode >= 300 {
+			e = fmt.Errorf("daemon returned %s", resp.Status)
+		}
+		return e
+	}})
+	cmd.AddCommand(&cobra.Command{Use: "version", Short: "Print the local build version", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, _ []string) { fmt.Fprintln(cmd.OutOrStdout(), Version) }})
 	return cmd
 }

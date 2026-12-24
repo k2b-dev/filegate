@@ -17,6 +17,10 @@
     "./utils": {
       "types": "./dist/utils.d.ts",
       "import": "./dist/utils.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js"
     }
   },
   "files": [
@@ -44,6 +48,8 @@
   },
   "license": "MIT",
   "devDependencies": {
+    "playwright-core": "1.66.1",
+    "tus-js-client": "4.3.1",
     "typescript": "^5.8"
   }
 }

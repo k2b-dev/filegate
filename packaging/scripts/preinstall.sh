@@ -9,8 +9,16 @@ filegate.service is currently running.
 Stop the service before installing or upgrading Filegate:
   sudo systemctl stop filegate
 
-Then rerun the package install/upgrade command and start the service again.
+On Debian, rejecting a v7 upgrade can cause dpkg to run the old v7
+post-install script. Check the owner, group, mode and ACL of /srv/filegate/cloud
+after this attempt. Restore the saved permissions before retrying.
+Save permissions before running the package manager. Validate the new
+configuration before starting Filegate.
 EOF
+    data=${FILEGATE_DATA_DIR:-/srv/filegate/cloud}
+    if [ -d "$data" ]; then
+      stat -L -c 'Before rollback: uid=%u gid=%g mode=%a' -- "$data" >&2 || true
+    fi
     exit 1
   fi
 fi
@@ -27,8 +35,8 @@ if ! id -u filegate >/dev/null 2>&1; then
   useradd \
     --system \
     --gid filegate \
-    --home /var/lib/filegate \
-    --create-home \
+    --home /nonexistent \
+    --no-create-home \
     --shell "${NOLOGIN}" \
     --comment "Filegate service user" \
     filegate

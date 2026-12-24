@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/k2b-dev/filegate/v7/domain"
+	"github.com/k2b-dev/filegate/v8/domain"
 	"golang.org/x/sys/unix"
 )
 
@@ -39,6 +39,7 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(m.Run())
 }
+
 func executionFixture(t testing.TB) (*Files, *executionFiles) {
 	t.Helper()
 	if os.Geteuid() != 0 {
@@ -55,13 +56,14 @@ func executionFixture(t testing.TB) (*Files, *executionFiles) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { f.Close() })
-	if err = f.Mkdir(".filegate", 0700); err != nil {
+	stage := t.TempDir()
+	if err = os.Chmod(stage, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.SecurePrivate(); err != nil {
+	if err = f.AttachStage(stage); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.Mkdir(".filegate/staging", 0700); err != nil {
+	if err = f.Mkdir(".filegate/filegate-v8", 0700); err != nil {
 		t.Fatal(err)
 	}
 	scope, closeScope, err := f.WithExecution(context.Background(), 12345, 12345, []uint32{12346})
@@ -71,6 +73,7 @@ func executionFixture(t testing.TB) (*Files, *executionFiles) {
 	t.Cleanup(closeScope)
 	return f, scope.(*executionFiles)
 }
+
 func TestExecutionLeafTraversalAndGroups(t *testing.T) {
 	f, e := executionFixture(t)
 	dir := f.root.Name()
@@ -105,6 +108,7 @@ func TestExecutionLeafTraversalAndGroups(t *testing.T) {
 		t.Fatalf("unexpected owner %d:%d", uid, gid)
 	}
 }
+
 func TestExecutionPublicationAndMetadata(t *testing.T) {
 	f, e := executionFixture(t)
 	must := func(err error) {
@@ -118,13 +122,13 @@ func TestExecutionPublicationAndMetadata(t *testing.T) {
 	must(err)
 	must(target.Chown(12345, 12345))
 	target.Close()
-	stage, err := f.Open(".filegate/staging/content", os.O_CREATE|os.O_WRONLY, 0600)
+	stage, err := f.Open(".filegate/filegate-v8/content", os.O_CREATE|os.O_WRONLY, 0600)
 	must(err)
 	_, err = stage.WriteString("data")
 	must(err)
 	must(stage.Chown(12345, 12345))
 	stage.Close()
-	must(e.Rename(".filegate/staging/content", "target/file", false))
+	must(e.Rename(".filegate/filegate-v8/content", "target/file", false))
 	leaf, err := e.Open("target/file", os.O_RDONLY, 0)
 	must(err)
 	if err = e.Chown(leaf, 0, 0); !errors.Is(err, os.ErrPermission) {
@@ -132,22 +136,22 @@ func TestExecutionPublicationAndMetadata(t *testing.T) {
 	}
 	must(e.Chmod(leaf, 0640))
 	leaf.Close()
-	must(e.Rename("target/file", ".filegate/staging/deleted", false))
+	must(e.Remove("target/file"))
 	if _, err = f.Stat("target/file"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("quarantine original: %v", err)
+		t.Fatalf("remove original: %v", err)
 	}
-	must(f.Remove(".filegate/staging/deleted", false))
 	// Destination permission is checked at the actual rename syscall.
-	stage, err = f.Open(".filegate/staging/denied", os.O_CREATE|os.O_WRONLY, 0600)
+	stage, err = f.Open(".filegate/filegate-v8/denied", os.O_CREATE|os.O_WRONLY, 0600)
 	must(err)
 	stage.Close()
-	if err = e.Rename(".filegate/staging/denied", "no-write", false); !errors.Is(err, os.ErrPermission) {
+	if err = e.Rename(".filegate/filegate-v8/denied", "no-write", false); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("denied publication: %v", err)
 	}
-	if _, err = f.Stat(".filegate/staging/denied"); err != nil {
+	if _, err = f.Stat(".filegate/filegate-v8/denied"); err != nil {
 		t.Fatalf("failed publication lost stage: %v", err)
 	}
 }
+
 func TestExecutionACLAndPrivateAlias(t *testing.T) {
 	f, e := executionFixture(t)
 	must := func(err error) {
@@ -169,7 +173,7 @@ func TestExecutionACLAndPrivateAlias(t *testing.T) {
 		t.Fatalf("actor ACL mutation: %v", err)
 	}
 	// Move the private directory externally: inode checks still reject its alias.
-	must(os.Rename(filepath.Join(f.root.Name(), ".filegate"), filepath.Join(f.root.Name(), "alias")))
+	must(os.Rename(f.private.Name(), filepath.Join(f.root.Name(), "alias")))
 	if _, err = e.MetadataOpen("alias"); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("private alias: %v", err)
 	}
@@ -231,6 +235,7 @@ func TestExecutionAllThreadCredentialsAndCancellation(t *testing.T) {
 		t.Fatal("closed worker accepted operation")
 	}
 }
+
 func TestExecutionBoundedCapacity(t *testing.T) {
 	f, _ := executionFixture(t)
 	var closeScopes []func()
@@ -239,10 +244,10 @@ func TestExecutionBoundedCapacity(t *testing.T) {
 			closeScope()
 		}
 	}()
-	for i := 0; i < cap(workers); i++ {
+	for i := 0; i < cap(f.workers); i++ {
 		_, closeScope, err := f.WithExecution(context.Background(), 12345, 12345, nil)
 		if errors.Is(err, domain.ErrExecutionCapacity) {
-			if i != cap(workers)-1 {
+			if i != cap(f.workers)-1 {
 				t.Fatalf("capacity reached early at %d", i)
 			}
 			return
@@ -286,6 +291,7 @@ func TestExecutionDescriptorLifetimeAndPoisonedConnection(t *testing.T) {
 		t.Fatal("failed exchange returned before reaping worker")
 	}
 }
+
 func TestExecutionPacketRejectsExtraDescriptors(t *testing.T) {
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -394,5 +400,28 @@ func BenchmarkExecutionReadSweep(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*entries), "ns/file")
 		})
+	}
+}
+
+func TestExecutionLostWorkerBeforeRequest(t *testing.T) {
+	_, e := executionFixture(t)
+	if err := e.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-e.done
+	if _, err := e.Stat("."); !errors.Is(err, domain.ErrExecutionInterrupted) {
+		t.Fatal(err)
+	}
+}
+
+func TestExecutionWorkerSurvivesGroupStop(t *testing.T) {
+	_, e := executionFixture(t)
+	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		if err := e.cmd.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Stat("."); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

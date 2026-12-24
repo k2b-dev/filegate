@@ -1,199 +1,192 @@
-// Package cli runs Filegate and sends administrative commands to its daemon.
+// Package cli runs the single-directory Filegate service.
 package cli
 
 import (
 	"fmt"
-	"github.com/k2b-dev/filegate/v7/domain"
-	"gopkg.in/yaml.v3"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	httpadapter "github.com/k2b-dev/filegate/v8/adapter/http"
+	"github.com/k2b-dev/filegate/v8/domain"
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
 	Server struct {
-		Listen         string   `yaml:"listen"`
-		PublicURL      string   `yaml:"public_url"`
-		AllowedOrigins []string `yaml:"allowed_origins"`
+		Listen          string        `yaml:"listen"`
+		PublicURL       string        `yaml:"public_url"`
+		AllowedOrigins  []string      `yaml:"allowed_origins"`
+		HeaderTimeout   time.Duration `yaml:"header_timeout"`
+		IdleTimeout     time.Duration `yaml:"idle_timeout"`
+		Shutdown        time.Duration `yaml:"shutdown_timeout"`
+		ShutdownCleanup time.Duration `yaml:"shutdown_cleanup"`
+		HeaderBytes     int           `yaml:"header_bytes"`
 	} `yaml:"server"`
-	Auth struct {
+	Root          string        `yaml:"root"`
+	Staging       string        `yaml:"staging_dir"`
+	ReadOnly      bool          `yaml:"read_only"`
+	Execution     bool          `yaml:"execution"`
+	WorkerTimeout time.Duration `yaml:"worker_timeout"`
+	Workers       int           `yaml:"workers"`
+	Auth          struct {
 		TokenFile string `yaml:"token_file"`
 	} `yaml:"auth"`
-	Search struct {
-		TopK int `yaml:"topK"`
-	} `yaml:"search"`
-	StateDir string `yaml:"state_dir"`
-	Uploads  struct {
-		MaxFileSize string `yaml:"max_file_size"`
-	} `yaml:"uploads"`
-	Roots    []rootConfig `yaml:"roots"`
-	maxBytes int64
+	Limits struct {
+		httpadapter.Limits `yaml:",inline"`
+		FileBytes          int64 `yaml:"file_bytes"`
+		CopyBytes          int64 `yaml:"copy_bytes"`
+		Entries            int   `yaml:"entries"`
+		Depth              int   `yaml:"depth"`
+	} `yaml:"limits"`
+	Tus struct {
+		Enabled             bool          `yaml:"enabled"`
+		Cleanup             time.Duration `yaml:"cleanup"`
+		domain.UploadLimits `yaml:",inline"`
+	} `yaml:"tus"`
 }
-type rootConfig struct {
-	Managed    bool   `yaml:"managed"`
-	Execution  bool   `yaml:"execution"`
-	Name       string `yaml:"name"`
-	Path       string `yaml:"path"`
-	Index      bool   `yaml:"index"`
-	Versioning struct {
-		Enabled  bool         `yaml:"enabled"`
-		Cooldown string       `yaml:"cooldown"`
-		Keep     *domain.Keep `yaml:"keep"`
-	} `yaml:"versioning"`
+
+func defaults() Config {
+	c := Config{ReadOnly: true, Workers: 32, WorkerTimeout: 30 * time.Second}
+	c.Server.Listen = "127.0.0.1:8080"
+	c.Server.HeaderTimeout = 10 * time.Second
+	c.Server.IdleTimeout = 90 * time.Second
+	c.Server.Shutdown = time.Minute
+	c.Server.HeaderBytes = 64 << 10
+	c.Limits.Limits = httpadapter.Defaults()
+	c.Limits.FileBytes = 10 << 30
+	c.Limits.CopyBytes = 50 << 30
+	c.Limits.Entries = 100000
+	c.Limits.Depth = 128
+	c.Tus.Cleanup = 5 * time.Minute
+	c.Tus.UploadLimits = domain.UploadLimits{Count: 100, Bytes: 100 << 30, Lifetime: 24 * time.Hour}
+	return c
 }
 
 func LoadConfig(file string) (Config, error) {
-	c := Config{}
-	c.Search.TopK = domain.DefaultSearchTopK
-	c.Server.Listen = "127.0.0.1:8080"
-	c.Uploads.MaxFileSize = "10GiB"
+	c := defaults()
 	f, e := os.Open(file)
 	if e != nil {
 		return c, e
 	}
 	defer f.Close()
-	d := yaml.NewDecoder(io.LimitReader(f, 1<<20))
+	d := yaml.NewDecoder(f)
 	d.KnownFields(true)
 	if e = d.Decode(&c); e != nil {
-		return c, e
+		return c, fmt.Errorf("invalid configuration (v7 roots/state_dir require migration to a single root): %w", e)
 	}
-	if e = d.Decode(&struct{}{}); e != io.EOF {
-		return c, fmt.Errorf("exactly one YAML document required")
+	if d.Decode(new(any)) != io.EOF {
+		return c, fmt.Errorf("expected one YAML document")
 	}
-	if c.Auth.TokenFile == "" || !filepath.IsAbs(c.Auth.TokenFile) {
-		return c, fmt.Errorf("auth.token_file must be absolute")
-	}
-	if c.StateDir == "" || !filepath.IsAbs(c.StateDir) {
-		return c, fmt.Errorf("state_dir must be absolute")
-	}
-	c.StateDir, e = canonicalPath(c.StateDir)
-	if e != nil {
-		return c, e
-	}
-	u, e := url.Parse(c.Server.PublicURL)
-	if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
-		return c, fmt.Errorf("server.public_url must be an HTTP(S) origin")
-	}
-	c.Server.PublicURL = strings.TrimRight(c.Server.PublicURL, "/")
-	for _, origin := range c.Server.AllowedOrigins {
-		u, e := url.Parse(origin)
-		if e != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			return c, fmt.Errorf("invalid allowed origin")
-		}
-	}
-	c.maxBytes, e = parseSize(c.Uploads.MaxFileSize)
-	if e != nil || c.maxBytes < 1 {
-		return c, fmt.Errorf("invalid uploads.max_file_size")
-	}
-	if c.Search.TopK < 1 || c.Search.TopK > 100000 {
-		return c, fmt.Errorf("search.topK must be between 1 and 100000")
-	}
-	if len(c.Roots) == 0 {
-		return c, fmt.Errorf("at least one root required")
-	}
-	names := map[string]bool{}
-	namePattern := regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
-	for i := range c.Roots {
-		r := &c.Roots[i]
-		if !namePattern.MatchString(r.Name) || names[r.Name] {
-			return c, fmt.Errorf("invalid or duplicate root name %q", r.Name)
-		}
-		names[r.Name] = true
-		if !filepath.IsAbs(r.Path) {
-			return c, fmt.Errorf("root path must be absolute")
-		}
-		r.Path, e = filepath.EvalSymlinks(r.Path)
-		if e != nil {
-			return c, e
-		}
-		st, e := os.Stat(r.Path)
-		if e != nil || !st.IsDir() {
-			return c, fmt.Errorf("root must be an existing directory")
-		}
-		if overlap(r.Path, c.StateDir) {
-			return c, fmt.Errorf("state_dir and roots must not overlap")
-		}
-		for j := 0; j < i; j++ {
-			if overlap(r.Path, c.Roots[j].Path) {
-				return c, fmt.Errorf("roots must not overlap")
-			}
-		}
-		if r.Versioning.Enabled && !r.Index {
-			return c, fmt.Errorf("root %s: versioning requires index", r.Name)
-		}
-		if r.Versioning.Cooldown == "" {
-			r.Versioning.Cooldown = "1m"
-		}
-		duration, e := time.ParseDuration(r.Versioning.Cooldown)
-		if e != nil || duration < 0 {
-			return c, fmt.Errorf("invalid cooldown")
-		}
-		if r.Versioning.Keep == nil {
-			r.Versioning.Keep = &domain.Keep{Last: 10, Daily: 30, Monthly: 12}
-		}
-		k := r.Versioning.Keep
-		for _, n := range []int{k.Last, k.Hourly, k.Daily, k.Weekly, k.Monthly} {
-			if n < 0 || n > 100000 {
-				return c, fmt.Errorf("retention counts must be between 0 and 100000")
-			}
-		}
-	}
-	return c, nil
+	return c, c.validate()
 }
+
+func origin(s string) bool {
+	u, e := url.Parse(s)
+	return e == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && s == u.Scheme+"://"+u.Host
+}
+
+func (c *Config) validate() error {
+	_, port, e := net.SplitHostPort(c.Server.Listen)
+	if e != nil {
+		return e
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return fmt.Errorf("invalid listen port")
+	}
+	if c.Server.PublicURL != "" && !origin(c.Server.PublicURL) {
+		return fmt.Errorf("invalid public_url")
+	}
+	for _, s := range c.Server.AllowedOrigins {
+		if !origin(s) {
+			return fmt.Errorf("invalid origin")
+		}
+	}
+	if c.ReadOnly && (c.Staging != "" || c.Tus.Enabled) {
+		return fmt.Errorf("read_only excludes staging_dir and tus")
+	}
+	if c.Tus.Enabled && c.Server.PublicURL == "" {
+		return fmt.Errorf("tus requires public_url")
+	}
+	dirs := []*string{&c.Root}
+	if !c.ReadOnly {
+		dirs = append(dirs, &c.Staging)
+	}
+	for _, p := range dirs {
+		if !filepath.IsAbs(*p) {
+			return fmt.Errorf("root and writable staging_dir must be absolute")
+		}
+		canonical, e := filepath.EvalSymlinks(*p)
+		if e != nil {
+			return e
+		}
+		st, e := os.Stat(canonical)
+		if e != nil || !st.IsDir() {
+			return fmt.Errorf("expected an existing directory")
+		}
+		*p = canonical
+	}
+	if !c.ReadOnly && overlap(c.Root, c.Staging) {
+		return fmt.Errorf("staging_dir overlaps root")
+	}
+	if !filepath.IsAbs(c.Auth.TokenFile) {
+		return fmt.Errorf("token path must be absolute")
+	}
+	token, e := filepath.EvalSymlinks(c.Auth.TokenFile)
+	if e != nil {
+		return e
+	}
+	if st, e := os.Stat(token); e != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("token must be a regular file")
+	}
+	if overlap(c.Root, token) || (!c.ReadOnly && overlap(c.Staging, token)) {
+		return fmt.Errorf("token must be outside data and staging directories")
+	}
+	if c.Server.ShutdownCleanup < 0 || c.Server.ShutdownCleanup >= c.Server.Shutdown {
+		return fmt.Errorf("shutdown_cleanup must be nonnegative and shorter than shutdown_timeout")
+	}
+	l := c.Limits
+	if l.MaxPage < l.Page || l.Lease < time.Second || l.Lease > l.MaxLease || l.MaxLease%time.Second != 0 || l.Lease%time.Second != 0 {
+		return fmt.Errorf("invalid page or lease limits")
+	}
+	for _, v := range []int{c.Workers, c.Server.HeaderBytes, l.Uploads, l.Downloads, l.Scans, l.Streams, l.StreamEntries, l.Mutations, l.MaxPage, l.Page, l.SearchHits, l.RetryAfter, l.Entries, l.Depth, c.Tus.Count} {
+		if v <= 0 || v > 1<<30 {
+			return fmt.Errorf("invalid capacity")
+		}
+	}
+	for _, v := range []time.Duration{c.WorkerTimeout, c.Server.HeaderTimeout, c.Server.IdleTimeout, c.Server.Shutdown, l.TransferIdle, l.MutationTime, l.Takeover, l.ScanTime, c.Tus.Cleanup, c.Tus.Lifetime} {
+		if v <= 0 {
+			return fmt.Errorf("invalid duration")
+		}
+	}
+	if l.FileBytes <= 0 || l.CopyBytes <= 0 || l.JSONBytes <= 0 || c.Tus.Bytes <= 0 {
+		return fmt.Errorf("invalid byte limit")
+	}
+	return checkLayout(*c)
+}
+
 func overlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+string(os.PathSeparator)) || strings.HasPrefix(b, a+string(os.PathSeparator)) || a == "/" || b == "/"
 }
-func parseSize(s string) (int64, error) {
-	for _, x := range []struct {
-		suffix string
-		n      int64
-	}{{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}, {"B", 1}} {
-		if strings.HasSuffix(s, x.suffix) {
-			v, e := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(s, x.suffix)), 10, 64)
-			if e != nil || v < 0 || v > ((1<<63-1)/x.n) {
-				return 0, fmt.Errorf("size out of range")
-			}
-			return v * x.n, nil
-		}
-	}
-	return strconv.ParseInt(s, 10, 64)
-}
+
 func (c Config) token() (string, error) {
-	b, e := os.ReadFile(c.Auth.TokenFile)
+	f, e := os.Open(c.Auth.TokenFile)
+	if e != nil {
+		return "", e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, 4099))
 	if e != nil {
 		return "", e
 	}
 	s := strings.TrimSpace(string(b))
-	if len(s) < 32 || len(s) > 4096 || strings.ContainsAny(s, "\r\n") {
+	if len(b) > 4098 || len(s) < 32 || len(s) > 4096 || strings.ContainsAny(s, "\r\n") {
 		return "", fmt.Errorf("token file must contain one token of 32–4096 bytes")
 	}
 	return s, nil
-}
-
-func canonicalPath(p string) (string, error) {
-	p = filepath.Clean(p)
-	suffix := []string{}
-	for {
-		resolved, e := filepath.EvalSymlinks(p)
-		if e == nil {
-			for i := len(suffix) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, suffix[i])
-			}
-			return resolved, nil
-		}
-		if !os.IsNotExist(e) {
-			return "", e
-		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			return "", e
-		}
-		suffix = append(suffix, filepath.Base(p))
-		p = parent
-	}
 }
