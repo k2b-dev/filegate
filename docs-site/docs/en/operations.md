@@ -18,8 +18,10 @@ listener with the backend token. `GET /health` only reports readiness.
 The Linux packages create the `filegate` account and install a read-only
 configuration. Provide the token separately, for example as a root-owned file
 readable by group `filegate` with mode `0640`. The service stays disabled until
-you enable it. Stop it before upgrading. Existing data directories keep their
-owner and permissions.
+you enable it. Stop it before upgrading. The v8 installer preserves the owner and
+permissions of existing data directories. A rejected Debian upgrade can
+run the old v7 installer again. Follow the [migration precautions](/docs/en/upgrade)
+before invoking the package manager.
 
 The unit uses `ProtectSystem=strict` and allows writes under `/srv/filegate`.
 Use one shared parent for data and staging in `ReadWritePaths=` so both

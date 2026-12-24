@@ -16,6 +16,9 @@ func TestPreinstallFailsWhenFilegateServiceIsActive(t *testing.T) {
 	if !strings.Contains(out, "filegate.service is currently running") {
 		t.Fatalf("output=%q, want active-service warning", out)
 	}
+	if !strings.Contains(out, "old v7") || !strings.Contains(out, "Before rollback: uid=") || !strings.Contains(out, "mode=2770") {
+		t.Fatalf("missing Debian rollback warning or original permissions: %s", out)
+	}
 	if !strings.Contains(out, "systemctl stop filegate") {
 		t.Fatalf("output=%q, want stop instruction", out)
 	}
@@ -36,8 +39,12 @@ func runPreinstallWithSystemctl(t *testing.T, state string) (string, error) {
 	writeExecutable(t, filepath.Join(binDir, "getent"), "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, filepath.Join(binDir, "id"), "#!/bin/sh\nexit 0\n")
 
+	data := t.TempDir()
+	if err := os.Chmod(data, os.ModeSetgid|0770); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command("sh", "./preinstall.sh")
-	cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "FILEGATE_DATA_DIR="+data, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

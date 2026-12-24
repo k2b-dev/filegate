@@ -57,7 +57,9 @@ Start with `root`, `auth.token_file` and `read_only: true`. For writes, set
 `read_only: false` and configure a separate service-owned `0700` staging
 directory on the same mount outside the NFS export. Validate as the service
 user. Run `filegate status` after starting. Keep the listener private.
-Allow active work to drain before upgrades. The last part of `shutdown_timeout`
+Stop v7 and save directory ownership, modes and ACLs before upgrading.
+On Debian, check them even after a rejected upgrade because dpkg may run the
+old installer. Allow active work to drain before upgrades. The last part of `shutdown_timeout`
 is reserved for cleanup. Check partial results before retrying after interruption.
 Check `maintenanceError` for isolated uploads and pending cleanup.
 Check local filesystem visibility separately from NFS client cache behavior.

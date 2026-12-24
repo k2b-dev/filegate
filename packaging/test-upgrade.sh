@@ -18,7 +18,8 @@ printf '\n# Local v7 settings\n' >> /etc/filegate/conf.yaml
 cp /etc/filegate/conf.yaml /tmp/conf-v7.yaml
 mkdir -p /var/lib/filegate /srv/filegate/cloud
 touch /var/lib/filegate/legacy-state /srv/filegate/cloud/legacy-data
-chmod 2750 /srv/filegate/cloud
+chown 0:2000 /srv/filegate/cloud
+chmod 2770 /srv/filegate/cloud
 if [[ "$new" == *.deb ]]; then
   # Simulate systemd reporting a running service in this disposable container.
   mv /usr/bin/systemctl /usr/bin/systemctl.real
@@ -26,7 +27,13 @@ if [[ "$new" == *.deb ]]; then
   chmod +x /usr/bin/systemctl
   if dpkg --unpack "$new" >/tmp/rejected-upgrade 2>&1; then exit 1; fi
   grep -q 'currently running' /tmp/rejected-upgrade
+  grep -q 'Before rollback: uid=0 gid=2000 mode=2770' /tmp/rejected-upgrade
   test "$(/usr/bin/fg version)" = "7.1.0"
+  # dpkg invokes the installed 7.1.0 postinst on abort-upgrade. Verify
+  # its side effect, then restore the fixture before the supported upgrade.
+  test "$(stat -c '%U:%G %a' /srv/filegate/cloud)" = "filegate:filegate 2750"
+  chown 0:2000 /srv/filegate/cloud
+  chmod 2770 /srv/filegate/cloud
   mv /usr/bin/systemctl.real /usr/bin/systemctl
 fi
 case "$new" in
@@ -37,7 +44,7 @@ test "$(filegate version)" = "$version"
 cmp /tmp/conf-v7.yaml /etc/filegate/conf.yaml
 test -f /var/lib/filegate/legacy-state
 test -f /srv/filegate/cloud/legacy-data
-test "$(stat -c %a /srv/filegate/cloud)" = 2750
+test "$(stat -c '%u:%g %a' /srv/filegate/cloud)" = "0:2000 2770"
 if filegate validate >/tmp/validation 2>&1; then exit 1; fi
 grep -q 'require migration' /tmp/validation
 

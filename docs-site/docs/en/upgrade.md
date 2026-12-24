@@ -10,6 +10,27 @@ description: Replace the multi-root service and prepare a consistent rollback.
 Plan a coordinated cutover. The new Go module ends in `/v8`. The HTTP prefix
 remains `/v1`. Existing root routes, SDKs and signed URLs are incompatible.
 
+## Before running the package manager
+
+Stop the old service first. On Debian, even a rejected upgrade can run the
+installed v7.1.0 post-install script during rollback. That script assigns
+`/srv/filegate/cloud` to `filegate:filegate` and applies mode `0750`, which
+can remove group write access. Save the original numeric owner, group, mode
+and ACL outside the export before attempting the upgrade. For example, as
+root with the ACL utilities installed, save a copy in a protected directory.
+
+```sh
+getfacl --absolute-names --numeric /srv/filegate/cloud > /root/filegate-cloud.acl
+```
+
+If dpkg rejects the upgrade, stop writes and compare the directory with
+the saved ACL. After confirming the path still identifies the same directory,
+use `setfacl --restore=/root/filegate-cloud.acl` to restore changed permissions.
+Verify owner, group, mode and ACL before retrying or resuming v7. The refusal
+message reports the pre-rollback UID, GID and mode when available.
+
+## Cutover
+
 1. Inventory clients, exports, active transfers and required history. Finish
    old sessions or discard them deliberately. Pause writes through all paths,
    including NFS. Stop the old service.
