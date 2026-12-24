@@ -22,7 +22,8 @@ you enable it. Stop it before upgrading. Existing data directories keep their
 owner and permissions.
 
 The unit uses `ProtectSystem=strict` and allows writes under `/srv/filegate`.
-Add required mount paths with a `ReadWritePaths=` override. Check `ProtectHome`
+Use one shared parent for data and staging in `ReadWritePaths=` so both
+paths remain on the same mount. Check `ProtectHome`
 before using home directories. Keep `TimeoutStopSec` longer than graceful shutdown.
 Use `systemctl enable --now filegate` after validation. Inspect startup failures
 with `journalctl -u filegate`.
@@ -41,7 +42,9 @@ Keep the published port private. The Caddy example forwards only direct requests
 - Check `maintenanceError` in the authenticated status and service logs for
   cleanup failures. Filegate isolates damaged or mismatched upload records
   individually. It retains their private files for inspection and omits the
-  IDs from active transfers. The warning remains until a clean restart.
+  IDs from active transfers. Check the log for the upload ID and reason.
+  Isolated files still consume disk space outside the active reservation total.
+  The warning remains until a clean restart.
   Check free space, ownership and mount health. Back up the staging directory
   before repairing it while stopped. Never move it to a different export.
 - Disabling tus stops expiration processing and leaves pending transfers on disk.

@@ -519,7 +519,11 @@ type stalledPage struct {
 
 func (p *stalledPage) SetWriteDeadline(t time.Time) error { p.deadline = !t.IsZero(); return nil }
 func (p *stalledPage) Write(b []byte) (int, error) {
-	close(p.writing)
+	select {
+	case <-p.writing:
+	default:
+		close(p.writing)
+	}
 	<-p.release
 	return p.ResponseRecorder.Write(b)
 }
@@ -552,6 +556,7 @@ func TestMaterializedPageReleasesSlot(t *testing.T) {
 func TestCopyAndDeleteShareCapacity(t *testing.T) {
 	x := setup(t)
 	put(t, x.r, "src", "content", domain.WriteOptions{})
+	put(t, x.r, "other", "unrelated", domain.WriteOptions{})
 	block, release := make(chan struct{}), make(chan struct{})
 	x.r.Files = &directoryFiles{Files: x.files, beforeRename: func(_, target string) error {
 		if target == "copy" {
@@ -580,7 +585,11 @@ func TestCopyAndDeleteShareCapacity(t *testing.T) {
 		t.Fatalf("copy returned before publish: %v", e)
 	}
 	e = c.Remove(ctx, "src", true)
+	single := c.Remove(ctx, "other", false)
 	close(release)
+	if single != nil {
+		t.Fatal(single)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -590,5 +599,62 @@ func TestCopyAndDeleteShareCapacity(t *testing.T) {
 	}
 	if e = c.Remove(ctx, "src", true); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestExecutionDownloadReleasesWorker(t *testing.T) {
+	x := executionFixture(t)
+	x.files.(interface{ ConfigureWorkers(int, time.Duration) }).ConfigureWorkers(1, time.Minute)
+	put(t, x.r, "data", "file", domain.WriteOptions{})
+	h, err := adapter.New(x.r, adapter.Options{Token: token, Limits: adapter.Defaults()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(route string) *http.Request {
+		req := httptest.NewRequest("GET", route, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Filegate-Execution", `{"uid":21001,"gid":21002}`)
+		return req
+	}
+	p := &stalledPage{ResponseRecorder: httptest.NewRecorder(), writing: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(p, get("/v1/content?path=data")) }()
+	<-p.writing
+	other := httptest.NewRecorder()
+	h.ServeHTTP(other, get("/v1/stat?path=data"))
+	close(p.release)
+	<-done
+	if p.Code != 200 || other.Code != 200 || !p.deadline {
+		t.Fatal(p.Code, other.Code, p.deadline)
+	}
+}
+
+func TestStreamSlotIndependentOfSortedPages(t *testing.T) {
+	x := setup(t)
+	put(t, x.r, "file", "abc", domain.WriteOptions{})
+	l := adapter.Defaults()
+	l.Scans = 1
+	l.Streams = 1
+	h, e := adapter.New(x.r, adapter.Options{Token: token, Limits: l})
+	if e != nil {
+		t.Fatal(e)
+	}
+	get := func(route string) *http.Request {
+		r := httptest.NewRequest("GET", route, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		return r
+	}
+	p := &stalledPage{ResponseRecorder: httptest.NewRecorder(), writing: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(p, get("/v1/entries?stream=true")) }()
+	<-p.writing
+	other := httptest.NewRecorder()
+	h.ServeHTTP(other, get("/v1/entries"))
+	stream := httptest.NewRecorder()
+	h.ServeHTTP(stream, get("/v1/entries?stream=true"))
+	close(p.release)
+	<-done
+	if !p.deadline || other.Code != 200 || stream.Code != 503 {
+		t.Fatal(p.deadline, other.Code, stream.Code)
 	}
 }

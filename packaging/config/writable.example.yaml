@@ -21,6 +21,7 @@ limits:
   uploads: 16
   downloads: 64
   scans: 4
+  streams: 4
   mutations: 2
   mutation_time: 1h
   stream_entries: 1000000

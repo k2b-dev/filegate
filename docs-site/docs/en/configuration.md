@@ -58,6 +58,7 @@ limits:
   uploads: 16
   downloads: 64
   scans: 4
+  streams: 4
   mutations: 2
   mutation_time: 1h
   stream_entries: 1000000
@@ -89,16 +90,18 @@ tus:
   and writes. `shutdown_timeout` bounds graceful shutdown.
 - `json_bytes` limits each control request. `file_bytes` limits each upload or
   copied file. `copy_bytes` limits total bytes across a copy.
-- `uploads`, `downloads` and `scans` limit concurrent transfers and listings.
+- `uploads`, `downloads` and `scans` limit concurrent transfers and sorted listings.
+  `streams` independently bounds live NDJSON enumerations.
   `retry_after` is the retry delay in seconds when capacity runs out.
   `workers` caps simultaneous Unix execution workers. Each worker request has a
   `worker_timeout` deadline. Enabling `execution`
-  requires a privileged service. See [Permissions](/docs/en/permissions).
+  requires a privileged service. Allow enough workers for active PUTs plus
+  simultaneous file operations. Downloads release their worker after opening the file. See [Permissions](/docs/en/permissions).
 - `entries` and `depth` bound visits and recursion. `scan_time` bounds browsing
   and search on sorted pages. Streaming uses `stream_entries` and the
   progress deadline instead. `search_hits` limits matches before pagination. Keep `page` at
   or below `max_page`.
-- `mutations` limits concurrent copy and delete operations. `mutation_time`
+- `mutations` limits concurrent copies and recursive deletes. `mutation_time`
   is a cooperative deadline for each. A kernel operation can take longer.
 - `takeover_timeout` bounds the wait for an interrupted PATCH to release its
   slot. A caller that receives 423 should probe the offset again.

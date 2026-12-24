@@ -1,6 +1,7 @@
 package httpadapter
 
 import (
+	"context"
 	"io"
 	"mime"
 	"net/http"
@@ -11,6 +12,17 @@ import (
 
 	"github.com/k2b-dev/filegate/v8/domain"
 )
+
+// Wait for an in-flight cancellation callback before the HTTP handler exits.
+func onCancel(ctx context.Context, fn func()) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { defer close(done); fn() })
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
 
 type progressReader struct {
 	io.Reader
@@ -48,8 +60,10 @@ func (b *progressReader) Read(p []byte) (int, error) {
 
 func (h *Handler) body(w http.ResponseWriter, r *http.Request) (*progressReader, func()) {
 	c := http.NewResponseController(w)
-	b := &progressReader{Reader: r.Body, controller: c, idle: h.opts.Limits.TransferIdle, remaining: r.ContentLength}
+	b := &progressReader{Reader: r.Body, controller: c, idle: h.opts.Limits.TransferIdle, remaining: r.ContentLength, stopped: make(chan struct{})}
+	stop := onCancel(r.Context(), func() { b.Interrupt() })
 	return b, func() {
+		stop()
 		if b.remaining == 0 {
 			_ = c.SetReadDeadline(time.Time{})
 		} else if r.ProtoMajor == 1 {
@@ -69,12 +83,13 @@ func (w progressWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-func (h *Handler) content(w http.ResponseWriter, r *http.Request, root *domain.Root, p string) error {
+func (h *Handler) content(w http.ResponseWriter, r *http.Request, root *domain.Root, p string, closeWorker func()) error {
 	f, err := root.Open(p)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	closeWorker()
 	st, err := f.Stat()
 	if err != nil {
 		return err
@@ -83,7 +98,7 @@ func (h *Handler) content(w http.ResponseWriter, r *http.Request, root *domain.R
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	c := http.NewResponseController(w)
-	defer c.SetWriteDeadline(time.Time{})
+	defer onCancel(r.Context(), func() { _ = c.SetWriteDeadline(time.Now()) })()
 	http.ServeContent(progressWriter{w, c, h.opts.Limits.TransferIdle}, r, name, st.ModTime(), f)
 	return nil
 }

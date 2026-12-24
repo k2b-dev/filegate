@@ -229,7 +229,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 		}
 		return h.tus(w, r, receiver, g.UploadID)
 	}
-	release, err := h.admit(g.Method + " /v1/content")
+	release, err := h.admit(g.Method+" /v1/content", r)
 	if err != nil {
 		return err
 	}
@@ -241,7 +241,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request) error {
 	defer close()
 	switch g.Method {
 	case "GET":
-		return h.content(w, r, root, string(g.Path))
+		return h.content(w, r, root, string(g.Path), close)
 	case "PUT":
 		return h.put(w, r, root, string(g.Path), g.Size, g.Options)
 	}
@@ -289,7 +289,7 @@ func (h *Handler) tus(w http.ResponseWriter, r *http.Request, root domain.Upload
 		return err
 	}
 	body, done := h.body(w, r)
-	body.stopped = make(chan struct{})
+
 	defer func() { <-h.uploads; close(body.stopped) }()
 	defer done()
 	u, err = root.Append(r.Context(), id, int64(offset), r.ContentLength, body)

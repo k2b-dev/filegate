@@ -10,7 +10,7 @@ import (
 	"github.com/k2b-dev/filegate/v8/domain"
 )
 
-func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Root, release func()) error {
+func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Root, release, closeWorker func()) error {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return domain.ErrInvalid
@@ -50,7 +50,7 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 	code := 200
 	switch r.Method + " " + r.URL.Path {
 	case "GET /v1/entries", "GET /v1/search":
-		return h.list(w, r, root, p, q, release)
+		return h.list(w, r, root, p, q, func() { release(); closeWorker() })
 	case "POST /v1/move", "POST /v1/copy":
 		var body api.TransferRequest
 		if err = h.decode(w, r, &body); err != nil {
@@ -86,7 +86,7 @@ func (h *Handler) files(w http.ResponseWriter, r *http.Request, root *domain.Roo
 		_, c.Bytes, c.Available, err = root.Files.Capacity()
 		v = c
 	case "GET /v1/content", "HEAD /v1/content":
-		return h.content(w, r, root, p)
+		return h.content(w, r, root, p, closeWorker)
 	case "PUT /v1/content":
 		opts := domain.WriteOptions{Overwrite: q.Get("overwrite") == "true"}
 		return h.put(w, r, root, p, r.ContentLength, opts)

@@ -75,6 +75,7 @@ func serve(parent context.Context, c Config) error {
 	}
 	ctx, stop := signal.NotifyContext(parent, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	srv.BaseContext = func(net.Listener) context.Context { return ctx }
 	var tick <-chan time.Time
 	if c.Tus.Enabled {
 		t := time.NewTicker(c.Tus.Cleanup)
@@ -87,7 +88,7 @@ func serve(parent context.Context, c Config) error {
 		select {
 		case <-tick:
 			if e := h.Maintain(); e != nil {
-				log.Print("cannot clean private uploads")
+				log.Printf("cannot clean private uploads: %v", e)
 			}
 		case e = <-result:
 			if errors.Is(e, http.ErrServerClosed) {

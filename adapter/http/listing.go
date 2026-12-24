@@ -54,6 +54,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root
 	}
 	release()
 	c := http.NewResponseController(w)
+	defer onCancel(r.Context(), func() { _ = c.SetWriteDeadline(time.Now()) })()
 	send(progressWriter{w, c, l.TransferIdle}, 200, page)
 	return nil
 }
@@ -61,7 +62,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, root *domain.Root
 func stream(ctx context.Context, w http.ResponseWriter, root *domain.Root, p string, idle time.Duration) error {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	c := http.NewResponseController(w)
-	defer c.SetWriteDeadline(time.Time{})
+	defer onCancel(ctx, func() { _ = c.SetWriteDeadline(time.Now()) })()
 	enc := json.NewEncoder(progressWriter{w, c, idle})
 	count := 0
 	err := root.Scan(ctx, p, false, func(_ string, n domain.Node) error {

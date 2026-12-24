@@ -6,7 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"slices"
@@ -29,6 +31,7 @@ type Limits struct {
 	MutationTime  time.Duration `yaml:"mutation_time"`
 	StreamEntries int           `yaml:"stream_entries"`
 	Takeover      time.Duration `yaml:"takeover_timeout"`
+	Streams       int           `yaml:"streams"`
 	Scans         int           `yaml:"scans"`
 	MaxPage       int           `yaml:"max_page"`
 	Page          int           `yaml:"page"`
@@ -42,7 +45,7 @@ type Limits struct {
 
 func Defaults() Limits {
 	return Limits{
-		JSONBytes: 65536, Uploads: 16, Downloads: 64, Scans: 4, Mutations: 2, MutationTime: time.Hour, StreamEntries: 1000000, Takeover: 2 * time.Second,
+		JSONBytes: 65536, Uploads: 16, Downloads: 64, Scans: 4, Streams: 4, Mutations: 2, MutationTime: time.Hour, StreamEntries: 1000000, Takeover: 2 * time.Second,
 		MaxPage: 1000, Page: 100, SearchHits: 1000, ScanTime: 30 * time.Second,
 		TransferIdle: 5 * time.Minute, RetryAfter: 2, Lease: time.Minute, MaxLease: 5 * time.Minute,
 	}
@@ -57,12 +60,12 @@ type Options struct {
 }
 
 type Handler struct {
-	root                                 *domain.Root
-	opts                                 Options
-	binding                              string
-	uploads, downloads, scans, mutations chan struct{}
-	statusMu                             sync.RWMutex
-	status                               api.System
+	root                                          *domain.Root
+	opts                                          Options
+	binding                                       string
+	uploads, downloads, scans, streams, mutations chan struct{}
+	statusMu                                      sync.RWMutex
+	status                                        api.System
 }
 
 func New(root *domain.Root, o Options) (*Handler, error) {
@@ -77,7 +80,7 @@ func New(root *domain.Root, o Options) (*Handler, error) {
 		return nil, domain.ErrInvalid
 	}
 	l := o.Limits
-	return &Handler{root: root, opts: o, binding: binding, uploads: make(chan struct{}, l.Uploads), downloads: make(chan struct{}, l.Downloads), scans: make(chan struct{}, l.Scans), mutations: make(chan struct{}, l.Mutations),
+	return &Handler{root: root, opts: o, binding: binding, uploads: make(chan struct{}, l.Uploads), downloads: make(chan struct{}, l.Downloads), scans: make(chan struct{}, l.Scans), streams: make(chan struct{}, l.Streams), mutations: make(chan struct{}, l.Mutations),
 		status: api.System{Version: o.Version, ReadOnly: root.Config.ReadOnly, Execution: root.Config.Execution, Direct: o.PublicURL != "", Tus: o.Tus}}, nil
 }
 
@@ -142,6 +145,8 @@ func classify(err error) failure {
 		return failure{400, "invalid_argument"}
 	case errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.ENOSYS):
 		return failure{501, "unsupported_operation"}
+	case errors.Is(err, domain.ErrExecutionInterrupted):
+		return failure{503, "execution_interrupted"}
 	case errors.Is(err, domain.ErrExecutionCapacity):
 		return failure{503, "execution_capacity"}
 	case errors.Is(err, domain.ErrACLUnsupported):
@@ -150,6 +155,8 @@ func classify(err error) failure {
 		return failure{409, "cross_device"}
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return failure{507, "insufficient_storage"}
+	case errors.Is(err, context.Canceled):
+		return failure{503, "interrupted"}
 	case os.IsTimeout(err), errors.Is(err, context.DeadlineExceeded):
 		return failure{408, "timeout"}
 	}
@@ -214,6 +221,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 		}
 		f := classify(err)
+		if f.code == 500 {
+			route := "backend"
+			if direct {
+				route = "direct"
+			} else if strings.HasPrefix(r.URL.Path, "/v1/uploads") {
+				route = "uploads"
+			} else if strings.HasPrefix(r.URL.Path, "/v1/") {
+				route = strings.SplitN(strings.TrimPrefix(r.URL.Path, "/v1/"), "/", 2)[0]
+			}
+			cause := fmt.Sprintf("%T", err)
+			var errno syscall.Errno
+			if errors.As(err, &errno) {
+				cause = errno.Error()
+			}
+			slog.Error("Filegate request failed", "method", r.Method, "route", route, "code", f.name, "cause", cause)
+		}
 		if f.code == 503 || f.code == 423 {
 			head.Set("Retry-After", strconv.Itoa(h.opts.Limits.RetryAfter))
 		}
@@ -247,7 +270,7 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 		send(w, 200, s)
 		return nil
 	}
-	release, err := h.admit(r.Method + " " + r.URL.Path)
+	release, err := h.admit(r.Method+" "+r.URL.Path, r)
 	if err != nil {
 		return err
 	}
@@ -266,7 +289,7 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 	if strings.HasPrefix(r.URL.Path, "/v1/uploads") || r.URL.Path == "/v1/downloads/direct" {
 		return h.transfers(w, r, root)
 	}
-	return h.files(w, r, root, func() { release(); close() })
+	return h.files(w, r, root, release, close)
 }
 
 func take(slots chan struct{}, name string) error {
@@ -280,17 +303,23 @@ func take(slots chan struct{}, name string) error {
 
 // Reserve capacity before starting a Unix worker. Early release is safe for
 // materialized listings, while streams keep their slot until completion.
-func (h *Handler) admit(route string) (func(), error) {
+func (h *Handler) admit(route string, r *http.Request) (func(), error) {
 	var slots chan struct{}
 	var kind string
 	switch route {
 	case "GET /v1/entries", "GET /v1/search":
 		slots, kind = h.scans, "scan"
+		if route == "GET /v1/entries" && r.URL.Query().Get("stream") == "true" {
+			slots, kind = h.streams, "stream"
+		}
 	case "GET /v1/content", "HEAD /v1/content":
 		slots, kind = h.downloads, "download"
 	case "PUT /v1/content":
 		slots, kind = h.uploads, "upload"
 	case "POST /v1/copy", "DELETE /v1/entries":
+		if r.Method == "DELETE" && r.URL.Query().Get("recursive") != "true" {
+			return func() {}, nil
+		}
 		slots, kind = h.mutations, "mutation"
 	default:
 		return func() {}, nil

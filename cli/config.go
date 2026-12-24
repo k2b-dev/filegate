@@ -150,7 +150,7 @@ func (c *Config) validate() error {
 	if l.MaxPage < l.Page || l.Lease < time.Second || l.Lease > l.MaxLease || l.MaxLease%time.Second != 0 || l.Lease%time.Second != 0 {
 		return fmt.Errorf("invalid page or lease limits")
 	}
-	for _, v := range []int{c.Workers, c.Server.HeaderBytes, l.Uploads, l.Downloads, l.Scans, l.StreamEntries, l.Mutations, l.MaxPage, l.Page, l.SearchHits, l.RetryAfter, l.Entries, l.Depth, c.Tus.Count} {
+	for _, v := range []int{c.Workers, c.Server.HeaderBytes, l.Uploads, l.Downloads, l.Scans, l.Streams, l.StreamEntries, l.Mutations, l.MaxPage, l.Page, l.SearchHits, l.RetryAfter, l.Entries, l.Depth, c.Tus.Count} {
 		if v <= 0 || v > 1<<30 {
 			return fmt.Errorf("invalid capacity")
 		}
