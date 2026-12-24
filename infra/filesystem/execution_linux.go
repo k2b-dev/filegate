@@ -29,22 +29,22 @@ import (
 const workerMarker = "--filegate-execution-worker"
 const packetLimit = 64 << 10
 
-type directoryID struct{ Dev, Ino uint64 }
+type inodeID struct{ Dev, Ino uint64 }
 
-func directoryIdentity(d *os.File) (directoryID, error) {
+func directoryIdentity(d *os.File) (inodeID, error) {
 	var st unix.Stat_t
 	err := unix.Fstat(int(d.Fd()), &st)
-	return directoryID{uint64(st.Dev), st.Ino}, err
+	return inodeID{uint64(st.Dev), st.Ino}, err
 }
 
 type executionRequest struct {
-	SourceParent, TargetParent *directoryID
-	Op                         string      `json:"op"`
-	Path                       string      `json:"path,omitempty"`
-	Target                     string      `json:"target,omitempty"`
-	Flags                      int         `json:"flags,omitempty"`
-	Mode                       os.FileMode `json:"mode,omitempty"`
-	Replace                    bool        `json:"replace,omitempty"`
+	SourceParent, TargetParent, Entry *inodeID
+	Op                                string      `json:"op"`
+	Path                              string      `json:"path,omitempty"`
+	Target                            string      `json:"target,omitempty"`
+	Flags                             int         `json:"flags,omitempty"`
+	Mode                              os.FileMode `json:"mode,omitempty"`
+	Replace                           bool        `json:"replace,omitempty"`
 
 	UID        int             `json:"uid,omitempty"`
 	GID        int             `json:"gid,omitempty"`
@@ -418,7 +418,7 @@ func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
 	}()
 	for _, v := range []struct {
 		path string
-		id   **directoryID
+		id   **inodeID
 	}{{q.Path, &q.SourceParent}, {q.Target, &q.TargetParent}} {
 		if v.path == "" {
 			continue
@@ -432,6 +432,9 @@ func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
 		id, err := directoryIdentity(d)
 		if err != nil {
 			return err
+		}
+		if *v.id != nil && **v.id != id {
+			return domain.ErrConflict
 		}
 		*v.id = &id
 	}
@@ -455,6 +458,10 @@ func (e *executionFiles) Mkdir(p string, mode os.FileMode) error {
 	}
 	return e.mutate(executionRequest{Op: "mkdir", Path: p, Mode: mode}, nil)
 }
+func (e *executionFiles) RemoveObserved(p string, parent, entry os.FileInfo) error {
+	return e.mutate(executionRequest{Op: "remove", Path: p, SourceParent: e.observedID(parent), Entry: e.observedID(entry)}, nil)
+}
+
 func (e *executionFiles) Remove(p string) error {
 	if privatePath(p) {
 		return e.Files.Remove(p)
@@ -674,7 +681,7 @@ func executeRequest(f *Files, q executionRequest, input *os.File) (executionRepl
 	var err error
 	f.expected = nil
 	if q.SourceParent != nil || q.TargetParent != nil {
-		f.expected = make(map[string]directoryID, 2)
+		f.expected = make(map[string]inodeID, 2)
 		if q.SourceParent != nil {
 			f.expected[path.Dir(q.Path)] = *q.SourceParent
 		}
@@ -697,7 +704,7 @@ func executeRequest(f *Files, q executionRequest, input *os.File) (executionRepl
 	case "mkdir":
 		err = f.Mkdir(q.Path, q.Mode)
 	case "remove":
-		err = f.Remove(q.Path)
+		err = f.remove(q.Path, nil, q.Entry)
 	case "rename":
 		err = f.Rename(q.Path, q.Target, q.Replace)
 	case "chmod":

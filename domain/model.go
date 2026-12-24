@@ -69,6 +69,7 @@ type Files interface {
 	Mkdir(string, os.FileMode) error
 	Rename(string, string, bool) error
 	Remove(string) error
+	RemoveObserved(path string, parent, entry os.FileInfo) error
 	Sync(string) error
 	SyncFile(*os.File) error
 	GetACL(*os.File, ACLScope) (ACL, error)

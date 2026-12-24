@@ -56,23 +56,27 @@ func (r *Root) Move(p, target string) (Node, error) {
 
 // A recursive operation always flushes pinned parents, including after a
 // partial failure. Adapters without batching sync each mutation immediately.
-func (r *Root) mutationView(recursive bool) (*Root, func(*error)) {
+func (r *Root) mutationView(recursive bool) (*Root, func() error) {
 	if batch, ok := r.Files.(interface{ BatchDirectorySync() (Files, func() error) }); ok && recursive {
 		files, flush := batch.BatchDirectorySync()
 		view := *r
 		view.Files = files
-		return &view, func(err *error) {
-			if e := flush(); e != nil {
-				*err = errors.Join(ErrUncertain, *err)
-			}
-		}
+		return &view, flush
 	}
-	return r, func(*error) {}
+	return r, func() error { return nil }
+}
+
+func finishMutation(flush func() error, completed *int, err *error) {
+	if e := flush(); e != nil {
+		*err = errors.Join(ErrUncertain, *err, e)
+	}
+	*err = partial(*completed, *err)
 }
 
 func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (result Node, err error) {
-	r, finish := r.mutationView(recursive)
-	defer finish(&err)
+	r, flush := r.mutationView(recursive)
+	completed := 0
+	defer finishMutation(flush, &completed, &err)
 	p, err = validWrite(p)
 	if err != nil {
 		return Node{}, err
@@ -92,7 +96,6 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 	// At most one entry per directory in the bounded traversal.
 	created := make(map[string]os.FileInfo)
 	remaining := r.Config.MaxCopyBytes
-	completed := 0
 	copyOne := func(name, dest string, st os.FileInfo) (Node, error) {
 		n := r.describe(name, st)
 		if err := ctx.Err(); err != nil {
@@ -122,7 +125,12 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 			}
 			f, err := r.Open(name)
 			if err != nil {
-				return Node{}, err
+				// Stat observed a regular file. A type change here is a conflict,
+				// unlike a symlink already present at the start of the operation.
+				if errors.Is(err, ErrInvalid) || errors.Is(err, os.ErrNotExist) {
+					return Node{}, ErrConflict
+				}
+				return Node{}, observedPathError(err)
 			}
 			defer f.Close()
 			opened, err := f.Stat()
@@ -156,10 +164,13 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 		}
 	}
 	result, err = copyOne(p, target, source)
-	if err != nil || !source.IsDir() {
+	if err != nil {
 		return result, err
 	}
 	completed++
+	if !source.IsDir() {
+		return result, nil
+	}
 	err = r.scan(ctx, p, traversal{recursive: true, copySource: source, entries: r.Config.MaxEntries}, func(name string, n os.FileInfo) error {
 		_, e := copyOne(name, path.Join(target, strings.TrimPrefix(name, p+"/")), n)
 		if e == nil {
@@ -182,32 +193,31 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 	if errors.Is(err, os.ErrNotExist) {
 		err = ErrConflict
 	}
-	return result, partial(completed, err)
+	return result, err
 }
 
 func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error) {
-	r, finish := r.mutationView(recursive)
-	defer finish(&err)
+	r, flush := r.mutationView(recursive)
+	completed := 0
+	defer finishMutation(flush, &completed, &err)
 	p, err = r.mutable(p)
 	if err != nil {
 		return err
 	}
 	left := r.Config.MaxEntries
-	completed := 0
-	var remove func(string, int) error
-	remove = func(name string, depth int) error {
+	root, err := r.Files.Stat(p)
+	if err != nil {
+		return err
+	}
+	var remove func(string, int, os.FileInfo, os.FileInfo) error
+	remove = func(name string, depth int, parent, st os.FileInfo) error {
 		if e := ctx.Err(); e != nil {
 			return e
 		}
-		if depth > r.Config.MaxDepth || left <= 0 {
-			return ErrLimit
-		}
-		left--
-		st, err := r.Files.Stat(name)
-		if err != nil {
-			return err
-		}
 		if st.IsDir() && recursive {
+			if depth > r.Config.MaxDepth {
+				return ErrLimit
+			}
 			d, err := r.Files.Open(name, os.O_RDONLY, 0)
 			if err != nil {
 				return observedPathError(err)
@@ -223,6 +233,10 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 			for {
 				names, e := d.Readdirnames(128)
 				for _, child := range names {
+					if left <= 0 {
+						return ErrLimit
+					}
+					left--
 					file, err := validWrite(path.Join(name, child))
 					if err != nil {
 						return ErrConflict
@@ -230,7 +244,13 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 					if err = r.samePath(name, pinned); err != nil {
 						return err
 					}
-					if err = remove(file, depth+1); err != nil && !errors.Is(err, os.ErrNotExist) {
+					// Observe children through the directory we enumerated. A fresh
+					// path lookup could adopt an unrelated replacement subtree.
+					entry, err := r.Files.StatChild(d, child)
+					if err == nil {
+						err = remove(file, depth+1, pinned, entry)
+					}
+					if err != nil && !errors.Is(err, os.ErrNotExist) {
 						return observedPathError(err)
 					}
 				}
@@ -245,12 +265,11 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 		if err := r.checkPath(name, st); err != nil {
 			return err
 		}
-		if err := r.Files.Remove(name); err != nil {
+		if err := r.Files.RemoveObserved(name, parent, st); err != nil {
 			return observedPathError(err)
 		}
 		completed++
 		return nil
 	}
-	err = remove(p, 1)
-	return partial(completed, err)
+	return remove(p, 1, nil, root)
 }

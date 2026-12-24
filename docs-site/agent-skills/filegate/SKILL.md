@@ -30,6 +30,9 @@ prefix alone does not identify a compatible service.
 - Use no-replace by default. Overwrite requires explicit authorization. A
   recursive copy or delete can return a partial count. Inspect actual paths
   before attempting recovery. Raw SDK methods preserve error responses.
+  Symlinks and special files stop recursive copies. Hidden reserved names
+  stop both recursive copy and removal. Coordinate with other writers
+  during deletion because a name can still change immediately before unlink.
 
 ## Give a browser limited access
 

@@ -25,7 +25,7 @@ type Files struct {
 	privateDev     uint64
 	privateIno     uint64
 	searchOnly     bool
-	expected       map[string]directoryID
+	expected       map[string]inodeID
 	protectPrivate bool
 }
 
@@ -216,14 +216,42 @@ func (f *Files) Rename(a, b string, replace bool) error {
 
 // Remove unlinks one entry only. The domain owns recursive work budgets.
 func (f *Files) Remove(p string) error {
+	return f.remove(p, nil, nil)
+}
+
+func (f *Files) observedID(st os.FileInfo) *inodeID {
+	if st == nil {
+		return nil
+	}
+	dev, ino, _, _, _ := f.Identity(st)
+	return &inodeID{dev, ino}
+}
+
+func (f *Files) RemoveObserved(p string, parent, entry os.FileInfo) error {
+	return f.remove(p, f.observedID(parent), f.observedID(entry))
+}
+
+func (f *Files) remove(p string, parent, entry *inodeID) error {
 	d, n, e := f.mutationParent(p)
 	if e != nil {
 		return e
 	}
 	defer d.Close()
+	if parent != nil {
+		id, err := directoryIdentity(d)
+		if err != nil {
+			return err
+		}
+		if id != *parent {
+			return domain.ErrConflict
+		}
+	}
 	var st unix.Stat_t
 	if e = unix.Fstatat(int(d.Fd()), n, &st, unix.AT_SYMLINK_NOFOLLOW); e != nil {
 		return e
+	}
+	if entry != nil && (entry.Dev != uint64(st.Dev) || entry.Ino != st.Ino) {
+		return domain.ErrConflict
 	}
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 		e = unix.Unlinkat(int(d.Fd()), n, unix.AT_REMOVEDIR)

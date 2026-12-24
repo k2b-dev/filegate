@@ -98,7 +98,7 @@ func TestScanBoundsAndPartialOperations(t *testing.T) {
 	if _, e = x.r.Copy(ctx, "d", "other", true); !errors.As(e, &partial) || partial.Completed != 3 {
 		t.Fatal(partial, e)
 	}
-	if e = x.r.Remove(ctx, "d", true); !errors.As(e, &partial) || partial.Completed != 1 {
+	if e = x.r.Remove(ctx, "d", true); !errors.As(e, &partial) || partial.Completed != 2 {
 		t.Fatal(partial, e)
 	}
 	x.r.Config.MaxEntries = 1

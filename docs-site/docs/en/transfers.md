@@ -34,7 +34,17 @@ symlink. A link itself can be moved or removed. The root is immutable.
 
 A recursive copy or removal can stop partway through. The error includes
 `completed` when entries have changed. Re-list both paths before deciding
-what to do next. There is no automatic rollback.
+what to do next. There is no automatic rollback. A final directory sync error
+reports the number of completed mutations even when durability is uncertain.
+
+A symlink or special file stops recursive copy with HTTP 400. Reserved names
+such as `.fg-note` are hidden from listings but stop recursive copy and removal
+with HTTP 409. Both operations count entries below the starting directory.
+Depth counts directory levels, including the starting directory.
+
+Removal checks observed directory and entry identities before unlinking.
+Linux cannot atomically compare the inode and unlink a name. Coordinate
+with external writers to prevent a last-moment change to the same name.
 
 Filegate stops a recursive copy on reserved names, detected source replacement
 or missing source entries. It also checks the identity of destination directories

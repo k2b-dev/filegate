@@ -246,7 +246,7 @@ func TestVanishingSearchSubtreeAndDeleteChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	put(t, x.r, "dir/file", "ok", domain.WriteOptions{})
-	x.r.Files = &vanishOnCheck{x.files, x.data, "dir/file", 2}
+	x.r.Files = &vanishOnCheck{x.files, x.data, "dir/file", 1}
 	if e = x.r.Remove(ctx, "dir", true); e != nil {
 		t.Fatal(e)
 	}
@@ -344,6 +344,132 @@ func TestCopyDetectsDestinationReplacement(t *testing.T) {
 			}
 			if files, e := os.ReadDir(filepath.Join(x.data, "dest")); e != nil || len(files) != 0 {
 				t.Fatal(files, e)
+			}
+		})
+	}
+}
+
+type swapDuringRemove struct {
+	domain.Files
+	at   string
+	swap func()
+}
+
+func (f *swapDuringRemove) StatChild(d *os.File, name string) (os.FileInfo, error) {
+	if f.at == "subtree" && name == "sub" {
+		f.swap()
+	}
+	return f.Files.StatChild(d, name)
+}
+func (f *swapDuringRemove) RemoveObserved(name string, parent, entry os.FileInfo) error {
+	if f.at != "subtree" && name == "tree/sub/file" {
+		f.swap()
+	}
+	return f.Files.RemoveObserved(name, parent, entry)
+}
+
+func TestRemoveDoesNotAdoptReplacement(t *testing.T)          { checkRemoveReplacement(t, false) }
+func TestExecutionRemoveDoesNotAdoptReplacement(t *testing.T) { checkRemoveReplacement(t, true) }
+func checkRemoveReplacement(t *testing.T, execution bool) {
+	for _, at := range []string{"subtree", "parent", "leaf"} {
+		t.Run(at, func(t *testing.T) {
+			var x *fixture
+			var r *domain.Root
+			if execution {
+				x = executionFixture(t)
+				r = executionView(t, x)
+			} else {
+				x = setup(t)
+				r = x.r
+			}
+			for _, name := range []string{"tree", "tree/sub", "replacement", "replacement/sub"} {
+				if _, err := r.Mkdir(name, domain.DirectoryOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put(t, r, "tree/sub/file", "original", domain.WriteOptions{})
+			put(t, r, "replacement/sub/file", "other", domain.WriteOptions{})
+			r.Files = &swapDuringRemove{r.Files, at, func() {
+				suffix := map[string]string{"subtree": "", "parent": "/sub", "leaf": "/sub/file"}[at]
+				if err := os.Rename(x.data+"/tree"+suffix, x.data+"/saved"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(x.data+"/replacement"+suffix, x.data+"/tree"+suffix); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			if err := r.Remove(ctx, "tree", true); !errors.Is(err, domain.ErrConflict) {
+				t.Fatal(err)
+			}
+			if got := read(t, r, "tree/sub/file"); got != "other" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+type brokenFlush struct{ domain.Files }
+
+func (b brokenFlush) BatchDirectorySync() (domain.Files, func() error) {
+	return b.Files, func() error { return errors.New("failed flush") }
+}
+func TestRecursiveLimitsAndFinalFlush(t *testing.T) {
+	x := setup(t)
+	if err := os.MkdirAll(x.data+"/src/sub", 0755); err != nil {
+		t.Fatal(err)
+	}
+	put(t, x.r, "src/sub/file", "content", domain.WriteOptions{})
+	x.r.Config.MaxEntries = 2
+	x.r.Config.MaxDepth = 2
+	if _, err := x.r.Copy(ctx, "src", "dst", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.r.Remove(ctx, "dst", true); err != nil {
+		t.Fatal(err)
+	}
+	x.r.Files = brokenFlush{x.files}
+	_, copyErr := x.r.Copy(ctx, "src", "dst", true)
+	for _, err := range []error{copyErr, x.r.Remove(ctx, "dst", true)} {
+		var partial *domain.PartialError
+		if !errors.As(err, &partial) || partial.Completed != 3 || !errors.Is(err, domain.ErrUncertain) {
+			t.Fatal(err, partial)
+		}
+	}
+}
+
+func TestCopyTypeChanges(t *testing.T) {
+	for _, at := range []string{"src/file", "dst", "original-symlink"} {
+		t.Run(at, func(t *testing.T) {
+			x := setup(t)
+			if err := os.Mkdir(x.data+"/src", 0755); err != nil {
+				t.Fatal(err)
+			}
+			want := domain.ErrConflict
+			if at == "original-symlink" {
+				if err := os.Symlink(".", x.data+"/src/file"); err != nil {
+					t.Fatal(err)
+				}
+				want = domain.ErrInvalid
+			} else {
+				put(t, x.r, "src/file", "content", domain.WriteOptions{})
+				x.r.Files = &swapOnOpen{x.files, at, func() {
+					p := filepath.Join(x.data, at)
+					if e := os.Rename(p, x.data+"/saved"); e != nil {
+						t.Fatal(e)
+					}
+					if at == "dst" {
+						if e := os.WriteFile(p, nil, 0644); e != nil {
+							t.Fatal(e)
+						}
+					} else if e := os.Mkdir(p, 0755); e != nil {
+						t.Fatal(e)
+					}
+				}}
+			}
+			_, err := x.r.Copy(ctx, "src", "dst", true)
+			var partial *domain.PartialError
+			if !errors.Is(err, want) || !errors.As(err, &partial) || partial.Completed != 1 {
+				t.Fatal(err, partial)
 			}
 		})
 	}

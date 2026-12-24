@@ -147,6 +147,9 @@ func (r *Root) parentPermissions(p string) (os.FileInfo, ACL, error) {
 	if e != nil {
 		return nil, ACL{}, e
 	}
+	if !st.IsDir() {
+		return nil, ACL{}, ErrConflict
+	}
 	a, e := r.Files.GetACL(f, DefaultACL)
 	return st, a, e
 }
