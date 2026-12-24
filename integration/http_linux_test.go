@@ -20,6 +20,7 @@ import (
 
 	adapter "github.com/k2b-dev/filegate/v8/adapter/http"
 	"github.com/k2b-dev/filegate/v8/domain"
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 	sdk "github.com/k2b-dev/filegate/v8/sdk/filegate"
 )
 
@@ -710,5 +711,125 @@ func TestMalformedRequestBody(t *testing.T) {
 	}
 	if _, err = x.r.Stat("bad"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestInterruptedStreamBeforeFirstEntry(t *testing.T) {
+	x := setup(t)
+	put(t, x.r, "entry", "abc", domain.WriteOptions{})
+	h, err := adapter.New(x.r, adapter.Options{Token: token, Limits: adapter.Defaults()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancelCause(r.Context())
+		cancel(http.ErrServerClosed)
+		h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer s.Close()
+	req, err := http.NewRequest("GET", s.URL+"/v1/entries?stream=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != 503 || !strings.Contains(string(b), `"error":"interrupted"`) || res.Header.Get("Retry-After") == "" {
+		t.Fatal(res.Status, string(b), err)
+	}
+}
+
+// Interrupt an admitted mutation at its final worker call. The HTTP context
+// stops the traversal, while the worker must still return a definite result.
+type interruptExecution struct {
+	*filesystem.Files
+	cancel context.CancelCauseFunc
+}
+
+func (f interruptExecution) WithExecution(ctx context.Context, uid, gid uint32, groups []uint32) (domain.Files, func(), error) {
+	files, closeWorker, err := f.Files.WithExecution(ctx, uid, gid, groups)
+	if err != nil {
+		return nil, nil, err
+	}
+	return interruptMutation{files.(domain.ExecutionFiles), ctx, f.cancel}, closeWorker, nil
+}
+
+type interruptMutation struct {
+	domain.ExecutionFiles
+	worker context.Context
+	cancel context.CancelCauseFunc
+}
+
+func (f interruptMutation) RemoveObserved(name string, parent, entry os.FileInfo) error {
+	f.cancel(http.ErrServerClosed)
+	if f.worker.Err() != nil {
+		return domain.ErrUncertain
+	}
+	return f.ExecutionFiles.RemoveObserved(name, parent, entry)
+}
+
+func (f interruptMutation) Rename(a, b string, replace bool) error {
+	if a == "src" {
+		f.cancel(context.Canceled)
+	} else {
+		f.cancel(http.ErrServerClosed)
+	}
+	if f.worker.Err() != nil {
+		return domain.ErrUncertain
+	}
+	return f.ExecutionFiles.Rename(a, b, replace)
+}
+
+func TestExecutionInterruptDuringMutation(t *testing.T) {
+	for _, op := range []string{"delete", "copy", "move"} {
+		t.Run(op, func(t *testing.T) {
+			x := executionFixture(t)
+			if err := os.Mkdir(x.data+"/src", 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(x.data+"/src", 0777); err != nil {
+				t.Fatal(err)
+			}
+			executionFile(t, x, "src/leaf", 0644)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			x.r.Files = interruptExecution{x.files.(*filesystem.Files), cancel}
+			h, err := adapter.New(x.r, adapter.Options{Token: token, Limits: adapter.Defaults()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(ctx, "DELETE", "/v1/entries?path=src&recursive=true", nil)
+			if op != "delete" {
+				body := fmt.Sprintf(`{"path":"src","target":{"path":"dst"},"recursive":%t}`, op == "copy")
+				req = httptest.NewRequestWithContext(ctx, "POST", "/v1/"+op, strings.NewReader(body))
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-Filegate-Execution", `{"uid":21001,"gid":21002}`)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if op == "move" {
+				if w.Code != 200 || !errors.Is(context.Cause(ctx), context.Canceled) {
+					t.Fatal(w.Code, w.Body.String())
+				}
+				if _, err := os.Stat(x.data + "/dst/leaf"); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if w.Code != 503 || !strings.Contains(w.Body.String(), `"error":"interrupted"`) || !strings.Contains(w.Body.String(), `"completed":1`) || w.Header().Get("Retry-After") == "" {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			dir := "src"
+			if op == "copy" {
+				dir = "dst"
+			}
+			if entries, err := os.ReadDir(x.data + "/" + dir); err != nil || len(entries) != 0 {
+				t.Fatal(entries, err)
+			}
+		})
 	}
 }

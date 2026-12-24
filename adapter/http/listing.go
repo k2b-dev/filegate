@@ -76,13 +76,15 @@ func stream(ctx context.Context, w http.ResponseWriter, root *domain.Root, p str
 		return nil
 	})
 	if err != nil {
-		if count == 0 {
+		if !out.started {
 			return err
 		}
 		f := classify(err)
 		_ = enc.Encode(api.StreamEntry{Failure: &api.Error{Error: f.name, Message: strings.ReplaceAll(f.name, "_", " ")}})
 	} else {
-		_ = enc.Encode(api.StreamEntry{Done: true})
+		if err := enc.Encode(api.StreamEntry{Done: true}); err != nil && !out.started {
+			return err
+		}
 	}
 	return nil
 }

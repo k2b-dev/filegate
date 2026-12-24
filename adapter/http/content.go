@@ -79,6 +79,7 @@ func (h *Handler) body(w http.ResponseWriter, r *http.Request) (*progressReader,
 type progressWriter struct {
 	http.ResponseWriter
 	ctx        context.Context
+	started    bool
 	mu         sync.Mutex
 	controller *http.ResponseController
 	idle       time.Duration
@@ -89,7 +90,10 @@ func newProgressWriter(ctx context.Context, w http.ResponseWriter, idle time.Dur
 	return out, onCancel(ctx, func() {
 		out.mu.Lock()
 		defer out.mu.Unlock()
-		_ = out.controller.SetWriteDeadline(time.Now())
+		// Before the first write the handler can still send a normal error.
+		if out.started {
+			_ = out.controller.SetWriteDeadline(time.Now())
+		}
 	})
 }
 
@@ -100,6 +104,7 @@ func (w *progressWriter) Write(p []byte) (int, error) {
 		w.mu.Unlock()
 		return 0, err
 	}
+	w.started = true
 	_ = w.controller.SetWriteDeadline(time.Now().Add(w.idle))
 	w.mu.Unlock()
 	return w.ResponseWriter.Write(p)

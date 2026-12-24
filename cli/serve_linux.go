@@ -109,18 +109,20 @@ func shutdown(srv *http.Server, interrupt context.CancelCauseFunc, total, cleanu
 	if cleanup == 0 {
 		cleanup = total / 5
 	}
+	log.Printf("shutdown: draining active requests for up to %s", total-cleanup)
 	end := time.Now().Add(total)
 	drain, cancel := context.WithDeadline(context.Background(), end.Add(-cleanup))
 	defer cancel()
 	if err := srv.Shutdown(drain); !errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
+	log.Printf("shutdown: interrupting remaining requests, allowing up to %s for cleanup", cleanup)
 	interrupt(http.ErrServerClosed)
 	final, stop := context.WithDeadline(context.Background(), end)
 	defer stop()
 	if err := srv.Shutdown(final); err != nil {
 		_ = srv.Close()
-		return err
+		return fmt.Errorf("shutdown forced after %s, check affected paths before retrying: %w", total, err)
 	}
 	return nil
 }

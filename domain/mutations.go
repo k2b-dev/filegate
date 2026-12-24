@@ -233,6 +233,9 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 			for {
 				names, e := d.Readdirnames(128)
 				for _, child := range names {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					if left <= 0 {
 						return ErrLimit
 					}
@@ -260,6 +263,9 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 				if e != nil {
 					return e
 				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 		}
 		if err := r.checkPath(name, st); err != nil {

@@ -279,13 +279,14 @@ func (h *Handler) backend(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer release()
 	ctx := r.Context()
-	// Once admitted, publication can finish even if the caller loses its
-	// connection. This also keeps an identity worker alive through rename.
+	// Keep the worker alive until the handler closes it. Recursive operations
+	// still check the request context between entries, so an in-flight call
+	// can finish and its result counts toward the partial response.
 	commit := r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/uploads/") && strings.HasSuffix(r.URL.Path, "/commit")
 	route := r.Method + " " + r.URL.Path
 	if commit || route == "POST /v1/move" || route == "POST /v1/directories" ||
 		route == "PATCH /v1/ownership" || route == "PUT /v1/acl" || route == "DELETE /v1/acl" ||
-		route == "DELETE /v1/entries" && r.URL.Query().Get("recursive") != "true" {
+		route == "DELETE /v1/entries" || route == "POST /v1/copy" {
 		ctx = context.WithoutCancel(ctx)
 	}
 	root, close, err := h.root.WithExecution(ctx, actor)
