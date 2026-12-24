@@ -147,6 +147,9 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 		}
 		return e
 	})
+	if errors.Is(err, os.ErrNotExist) {
+		err = ErrConflict
+	}
 	return result, partial(completed, err)
 }
 
@@ -207,7 +210,7 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 				}
 			}
 		}
-		if err := r.samePath(name, st); err != nil {
+		if err := r.checkPath(name, st); err != nil {
 			return err
 		}
 		if err := r.Files.Remove(name); err != nil {

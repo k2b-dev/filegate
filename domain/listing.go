@@ -44,8 +44,16 @@ type traversal struct {
 }
 
 func (r *Root) samePath(name string, pinned os.FileInfo) error {
+	err := r.checkPath(name, pinned)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (r *Root) checkPath(name string, pinned os.FileInfo) error {
 	now, err := r.Files.Stat(name)
-	if errors.Is(err, os.ErrNotExist) || err == nil && !os.SameFile(now, pinned) {
+	if err == nil && !os.SameFile(now, pinned) {
 		return ErrConflict
 	}
 	return err
@@ -111,13 +119,17 @@ func (r *Root) scan(ctx context.Context, base string, t traversal, visit func(st
 				if err == nil {
 					continue
 				}
-				if t.copySource == nil && errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				if t.search != nil && errors.Is(err, os.ErrPermission) {
+				if t.search != nil && (errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrConflict) || errors.Is(err, os.ErrPermission)) {
 					t.search.Skipped++
 					t.search.Incomplete = true
-					t.search.Reason = "permission"
+					if errors.Is(err, os.ErrPermission) {
+						t.search.Reason = "permission"
+					} else {
+						t.search.Reason = "changed"
+					}
+					continue
+				}
+				if t.copySource == nil && errors.Is(err, os.ErrNotExist) {
 					continue
 				}
 				return err

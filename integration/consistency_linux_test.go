@@ -4,16 +4,17 @@ package integration_test
 
 import (
 	"errors"
-	"github.com/k2b-dev/filegate/v8/domain"
-	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/k2b-dev/filegate/v8/domain"
+	"github.com/k2b-dev/filegate/v8/infra/filesystem"
 )
 
 func TestLiveRenameDuringEnumeration(t *testing.T) {
-	for _, op := range []string{"scan", "copy", "move"} {
+	for _, op := range []string{"scan", "copy", "moved-only", "move"} {
 		t.Run(op, func(t *testing.T) {
 			x := setup(t)
 			src := filepath.Join(x.data, "src")
@@ -26,6 +27,9 @@ func TestLiveRenameDuringEnumeration(t *testing.T) {
 			replace := func() {
 				if err := os.Rename(src, src+"-old"); err != nil {
 					t.Fatal(err)
+				}
+				if op == "moved-only" {
+					return
 				}
 				if err := os.Mkdir(src, 0755); err != nil {
 					t.Fatal(err)
@@ -44,7 +48,7 @@ func TestLiveRenameDuringEnumeration(t *testing.T) {
 				if !errors.Is(err, domain.ErrConflict) {
 					t.Fatal(err)
 				}
-			case "copy":
+			case "copy", "moved-only":
 				moved := false
 				x.r.Files = &directoryFiles{Files: x.files, beforeRename: func(_, b string) error {
 					if !moved && strings.HasPrefix(b, "dest/") {
@@ -55,7 +59,7 @@ func TestLiveRenameDuringEnumeration(t *testing.T) {
 				}}
 				_, err := x.r.Copy(ctx, "src", "dest", true)
 				var partial *domain.PartialError
-				if !errors.As(err, &partial) || partial.Completed != 2 {
+				if !errors.As(err, &partial) || partial.Completed != 2 || !errors.Is(err, domain.ErrConflict) {
 					t.Fatal(err, partial)
 				}
 			case "move":
@@ -192,6 +196,73 @@ func TestExecutionRestrictiveMkdirAndBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := r.Copy(ctx, "source", "closed/denied", true); !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+}
+
+func TestExecutionMoveUsesActorLookup(t *testing.T) {
+	x := executionFixture(t)
+	if err := os.MkdirAll(filepath.Join(x.data, "closed/exists"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := executionView(t, x)
+	put(t, r, "file", "ok", domain.WriteOptions{})
+	for _, dir := range []string{"exists", "missing"} {
+		if _, err := r.Move("file", "closed/"+dir+"/target"); !errors.Is(err, os.ErrPermission) {
+			t.Fatal(dir, err)
+		}
+	}
+}
+
+type vanishOnCheck struct {
+	domain.Files
+	root, path string
+	count      int
+}
+
+func (v *vanishOnCheck) Stat(path string) (os.FileInfo, error) {
+	if path == v.path {
+		v.count--
+		if v.count == 0 {
+			if err := os.Remove(filepath.Join(v.root, path)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return v.Files.Stat(path)
+}
+func TestVanishingSearchSubtreeAndDeleteChild(t *testing.T) {
+	x := setup(t)
+	if err := os.Mkdir(filepath.Join(x.data, "gone"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	put(t, x.r, "report", "ok", domain.WriteOptions{})
+	x.r.Files = &vanishOnCheck{x.files, x.data, "gone", 1}
+	page, e := x.r.List(ctx, ".", "report", domain.ListingOptions{Limit: 10}, 5)
+	if e != nil || len(page.Items) != 1 || !page.Incomplete || page.Reason != "changed" || page.Skipped != 1 {
+		t.Fatal(page, e)
+	}
+	if err := os.Mkdir(filepath.Join(x.data, "dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	put(t, x.r, "dir/file", "ok", domain.WriteOptions{})
+	x.r.Files = &vanishOnCheck{x.files, x.data, "dir/file", 2}
+	if e = x.r.Remove(ctx, "dir", true); e != nil {
+		t.Fatal(e)
+	}
+}
+
+type ignoredChmod struct{ domain.Files }
+
+func (ignoredChmod) Chmod(*os.File, os.FileMode) error { return nil }
+func TestPrivateVerificationIsNotAnUncertainMutation(t *testing.T) {
+	x := setup(t)
+	x.r.Files = ignoredChmod{x.files}
+	_, err := x.r.Mkdir("group", domain.DirectoryOptions{Ownership: &domain.Ownership{DirMode: "2770"}})
+	if !errors.Is(err, os.ErrPermission) || errors.Is(err, domain.ErrUncertain) {
+		t.Fatal(err)
+	}
+	if _, err = x.r.Stat("group"); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 }

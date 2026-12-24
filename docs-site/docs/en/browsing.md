@@ -37,9 +37,9 @@ using its current path.
 of each base name below `projects`. A nonempty query is required. Search uses
 the same page options as entries. Traversal stops at the configured time,
 entry, depth or match limit. A page with `incomplete: true` contains only the
-observed matches. The `reason` is `limit`, `timeout` or `permission`. When
-present, `skipped` counts inaccessible entries or subtrees. A missing child
-can disappear between reads. An inaccessible starting directory still fails.
+observed matches. The `reason` is `limit`, `timeout`, `changed` or `permission`. When present, `skipped` counts
+inaccessible, missing or replaced entries and subtrees. A changed or
+inaccessible starting directory still fails. Recheck matches before use.
 Pagination applies to the observed matches, so even the last page can be
 incomplete. Narrow the subtree or adjust [the limits](/docs/en/configuration)
 and retry. Never infer absence from an incomplete search.

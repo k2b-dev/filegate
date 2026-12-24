@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"reflect"
@@ -40,14 +41,16 @@ func chmod(f *os.File, mode os.FileMode) error {
 	return verifyMode(f, mode)
 }
 
+var errVerification = fmt.Errorf("metadata verification failed: %w", os.ErrPermission)
+
 func verifyMode(f *os.File, mode os.FileMode) error {
 	st, e := f.Stat()
 	if e != nil {
-		return ErrUncertain
+		return errVerification
 	}
 	// Linux can silently clear setgid when the caller lacks group membership.
 	if UnixMode(st.Mode()) != UnixMode(mode) {
-		return ErrUncertain
+		return errVerification
 	}
 	return nil
 }
@@ -73,11 +76,11 @@ func (r *Root) chown(f *os.File, uid, gid uint32) error {
 	}
 	st, e = f.Stat()
 	if e != nil {
-		return ErrUncertain
+		return errVerification
 	}
 	_, _, actualUID, actualGID, _ := r.Files.Identity(st)
 	if actualUID != uid || actualGID != gid {
-		return ErrUncertain
+		return errVerification
 	}
 	return nil
 }
@@ -326,6 +329,9 @@ func (r *Root) SetOwnership(p string, o *Ownership) (Node, error) {
 	}
 	defer f.Close()
 	if e = r.applyOwner(f, o); e != nil {
+		if errors.Is(e, errVerification) {
+			return Node{}, ErrUncertain
+		}
 		return Node{}, e
 	}
 	if e = f.Sync(); e != nil {

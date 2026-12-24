@@ -13,7 +13,7 @@ export interface Node {
 }
 export interface Page {
   incomplete?: boolean;
-  reason?: "permission" | "limit" | "timeout";
+  reason?: "permission" | "changed" | "limit" | "timeout";
   skipped?: number;
   items: Node[];
   next?: number;

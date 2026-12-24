@@ -22,7 +22,8 @@ prefix alone does not identify a compatible service.
 - Use `GET /v1/entries` for sorted pages or `stream=true` for immediate NDJSON.
   Only a terminal done record confirms completeness. A new request sees the
   current tree. Recheck paths after external modifications. For search, check
-  `incomplete`, `reason` and `skipped` before interpreting an empty page.
+  `incomplete`, `reason` and `skipped` before interpreting an empty page. A `changed` reason indicates concurrent
+  changes below the search root.
 - For directory provisioning, post `path` and `ownership` to `/v1/directories`.
   Pair uid and gid. Use `dirMode` such as `0700` or `2770` and `acl.default`
   for shared children. Specify `acl.access` separately. Confirm kernel values.

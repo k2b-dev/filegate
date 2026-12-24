@@ -9,13 +9,14 @@ import (
 )
 
 var (
-	ErrInvalid           = errors.New("invalid argument")
-	ErrConflict          = errors.New("conflict")
-	ErrDisabled          = errors.New("feature disabled")
-	ErrLimit             = errors.New("limit exceeded")
-	ErrACLUnsupported    = errors.New("POSIX ACLs are not supported by this filesystem")
-	ErrExecutionCapacity = errors.New("unix execution capacity exhausted")
-	ErrInvalidACL        = fmt.Errorf("%w: invalid ACL", ErrInvalid)
+	ErrInvalid              = errors.New("invalid argument")
+	ErrConflict             = errors.New("conflict")
+	ErrDisabled             = errors.New("feature disabled")
+	ErrLimit                = errors.New("limit exceeded")
+	ErrACLUnsupported       = errors.New("POSIX ACLs are not supported by this filesystem")
+	ErrExecutionInterrupted = errors.New("unix execution interrupted before publication")
+	ErrExecutionCapacity    = errors.New("unix execution capacity exhausted")
+	ErrInvalidACL           = fmt.Errorf("%w: invalid ACL", ErrInvalid)
 )
 
 type Ownership struct {

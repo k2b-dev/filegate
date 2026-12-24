@@ -418,7 +418,8 @@ func (e *executionFiles) mutate(q executionRequest, private *os.File) error {
 		if v.path == "" {
 			continue
 		}
-		d, err := e.Files.Open(path.Dir(v.path), os.O_RDONLY, 0)
+		// Resolve as the actor before obtaining the descriptor used for fsync.
+		d, err := e.MetadataOpen(path.Dir(v.path))
 		if err != nil {
 			return err
 		}
@@ -553,6 +554,9 @@ func (e *executionFiles) publish(dir *os.File, item, target string, replace bool
 	if err != nil {
 		if _, check := e.Files.Stat(item); check != nil {
 			return fmt.Errorf("%w: %v", domain.ErrUncertain, err)
+		}
+		if errors.Is(err, domain.ErrUncertain) {
+			return domain.ErrExecutionInterrupted
 		}
 		return err
 	}
