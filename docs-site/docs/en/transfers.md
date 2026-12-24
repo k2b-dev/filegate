@@ -37,7 +37,9 @@ A recursive copy or removal can stop partway through. The error includes
 what to do next. There is no automatic rollback.
 
 Filegate stops a recursive copy on reserved names, detected source replacement
-or missing source entries. Each copied file is synchronized before publication.
+or missing source entries. It also checks the identity of destination directories
+before copying children and before reporting success. On a detected replacement,
+expect a conflict and inspect both trees. Each copied file is synchronized before publication.
 Recursive mutations group directory synchronization and flush outstanding
 parents even after a partial error. Concurrent writers can still change content
 during a copy. For a consistent snapshot, coordinate with those writers.

@@ -52,65 +52,71 @@ func (r *Root) Mkdir(p string, o DirectoryOptions) (Node, error) {
 	if r.Config.ReadOnly {
 		return Node{}, ErrDisabled
 	}
-	return r.mkdir(p, o)
+	st, err := r.mkdir(p, o, nil)
+	if err != nil {
+		return Node{}, err
+	}
+	return r.describe(p, st), nil
 }
 
-func (r *Root) mkdir(p string, o DirectoryOptions) (Node, error) {
+func (r *Root) mkdir(p string, o DirectoryOptions, expectedParent os.FileInfo) (os.FileInfo, error) {
 	if _, e := r.Files.Stat(p); e == nil {
-		return Node{}, ErrPathConflict
+		return nil, ErrPathConflict
 	} else if !errors.Is(e, os.ErrNotExist) {
-		return Node{}, e
+		return nil, e
 	}
 	parent, inherited, e := r.parentPermissions(p)
 	aclUnsupported := errors.Is(e, ErrACLUnsupported)
 	if e != nil && !aclUnsupported {
-		return Node{}, e
+		return nil, e
+	}
+	if expectedParent != nil && (parent == nil || !os.SameFile(parent, expectedParent)) {
+		return nil, ErrConflict
 	}
 	if parent == nil || !parent.IsDir() {
-		return Node{}, fmt.Errorf("%w: parent must be an existing directory", ErrInvalid)
+		return nil, fmt.Errorf("%w: parent must be an existing directory", ErrInvalid)
 	}
 	if aclUnsupported && o.ACL != nil && (o.ACL.Access != nil || o.ACL.Default != nil) {
-		return Node{}, ErrACLUnsupported
+		return nil, ErrACLUnsupported
 	}
 	temp := stage + "tmp-" + newID()
 	if e = r.Files.Mkdir(temp, 0700); e != nil {
-		return Node{}, e
+		return nil, e
 	}
 	// The private ancestor protects the directory even after its final ownership
 	// and mode are installed. Cleanup is deliberately nonrecursive.
 	defer r.Files.Remove(temp)
 	f, e := r.Files.Open(temp, os.O_RDONLY, 0)
 	if e != nil {
-		return Node{}, e
+		return nil, e
 	}
 	defer f.Close()
 	if e = r.prepareDirectory(f, parent, inherited, aclUnsupported, o); e != nil {
-		return Node{}, e
+		return nil, e
 	}
 	if e = r.Files.SyncFile(f); e != nil {
-		return Node{}, e
+		return nil, e
 	}
 	st, e := f.Stat()
 	if e != nil {
-		return Node{}, e
+		return nil, e
 	}
-	n := r.describe(p, st)
 	if e = r.samePath(path.Dir(p), parent); e != nil {
-		return Node{}, e
+		return nil, e
 	}
 	if e = r.Files.Rename(temp, p, false); e != nil {
 		if errors.Is(e, os.ErrExist) {
-			return Node{}, r.classifyPathConflict(p, e)
+			return nil, r.classifyPathConflict(p, e)
 		}
 		if errors.Is(e, os.ErrPermission) {
-			return Node{}, ErrDirectoryPublish
+			return nil, ErrDirectoryPublish
 		}
 		if errors.Is(e, syscall.EXDEV) {
-			return Node{}, ErrCrossDevice
+			return nil, ErrCrossDevice
 		}
-		return Node{}, e
+		return nil, e
 	}
-	return n, nil
+	return st, nil
 }
 
 func (r *Root) prepareDirectory(f *os.File, parent os.FileInfo, inherited ACL, aclUnsupported bool, o DirectoryOptions) error {

@@ -88,6 +88,9 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 	if err != nil {
 		return Node{}, err
 	}
+	// Capture the inode before publication, never by looking up the new path.
+	// At most one entry per directory in the bounded traversal.
+	created := make(map[string]os.FileInfo)
 	remaining := r.Config.MaxCopyBytes
 	completed := 0
 	copyOne := func(name, dest string, st os.FileInfo) (Node, error) {
@@ -95,12 +98,24 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 		if err := ctx.Err(); err != nil {
 			return Node{}, err
 		}
+		parent := path.Dir(dest)
+		expected := created[parent]
+		if expected != nil {
+			if err := r.samePath(parent, expected); err != nil {
+				return Node{}, err
+			}
+		}
 		switch n.Type {
 		case "directory":
 			if !recursive {
 				return Node{}, ErrInvalid
 			}
-			return r.Mkdir(dest, DirectoryOptions{})
+			dir, err := r.mkdir(dest, DirectoryOptions{}, expected)
+			if err != nil {
+				return Node{}, err
+			}
+			created[dest] = dir
+			return r.describe(dest, dir), nil
 		case "file":
 			if n.Size > remaining {
 				return Node{}, ErrLimit
@@ -127,6 +142,11 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 				if now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime()) {
 					return ErrConflict
 				}
+				if expected != nil {
+					if err := r.samePath(parent, expected); err != nil {
+						return err
+					}
+				}
 				return r.samePath(name, st)
 			})
 			remaining -= node.Size
@@ -147,6 +167,18 @@ func (r *Root) Copy(ctx context.Context, p, target string, recursive bool) (resu
 		}
 		return e
 	})
+	if err == nil {
+		// Also detect a replacement during the final child or of an empty directory.
+		for dest, dir := range created {
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			if err = r.samePath(dest, dir); err != nil {
+				break
+			}
+		}
+	}
+	err = observedPathError(err)
 	if errors.Is(err, os.ErrNotExist) {
 		err = ErrConflict
 	}
@@ -178,7 +210,7 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 		if st.IsDir() && recursive {
 			d, err := r.Files.Open(name, os.O_RDONLY, 0)
 			if err != nil {
-				return err
+				return observedPathError(err)
 			}
 			defer d.Close()
 			pinned, e := d.Stat()
@@ -199,7 +231,7 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 						return err
 					}
 					if err = remove(file, depth+1); err != nil && !errors.Is(err, os.ErrNotExist) {
-						return err
+						return observedPathError(err)
 					}
 				}
 				if errors.Is(e, io.EOF) {
@@ -214,7 +246,7 @@ func (r *Root) Remove(ctx context.Context, p string, recursive bool) (err error)
 			return err
 		}
 		if err := r.Files.Remove(name); err != nil {
-			return err
+			return observedPathError(err)
 		}
 		completed++
 		return nil

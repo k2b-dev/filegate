@@ -266,3 +266,85 @@ func TestPrivateVerificationIsNotAnUncertainMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type swapOnOpen struct {
+	domain.Files
+	at   string
+	swap func()
+}
+
+func (f *swapOnOpen) Open(p string, flags int, m os.FileMode) (*os.File, error) {
+	if f.at == p {
+		f.at = ""
+		f.swap()
+	}
+	return f.Files.Open(p, flags, m)
+}
+
+func TestReplacedSearchDirectory(t *testing.T) {
+	for _, at := range []string{"dir", "dir/nested"} {
+		for _, kind := range []string{"file", "symlink"} {
+			t.Run(at+"/"+kind, func(t *testing.T) {
+				x := setup(t)
+				put(t, x.r, "report", "ok", domain.WriteOptions{})
+				dir := filepath.Join(x.data, "dir")
+				if e := os.MkdirAll(dir+"/nested", 0755); e != nil {
+					t.Fatal(e)
+				}
+				x.r.Files = &swapOnOpen{x.files, at, func() {
+					if e := os.Rename(dir, dir+"-old"); e != nil {
+						t.Fatal(e)
+					}
+					if kind == "file" {
+						put(t, x.r, "dir", "replacement", domain.WriteOptions{})
+					} else if e := os.Symlink("dir-old", dir); e != nil {
+						t.Fatal(e)
+					}
+				}}
+				page, e := x.r.List(ctx, ".", "report", domain.ListingOptions{Limit: 10}, 5)
+				if e != nil || len(page.Items) != 1 || !page.Incomplete || page.Reason != "changed" || page.Skipped == 0 {
+					t.Fatal(page, e)
+				}
+			})
+		}
+	}
+}
+
+type replacePublishedDir struct {
+	domain.Files
+	after string
+}
+
+func (f replacePublishedDir) Rename(a, b string, replace bool) error {
+	if err := f.Files.Rename(a, b, replace); err != nil {
+		return err
+	}
+	if b == f.after {
+		if err := f.Files.Rename("dest", "dest-old", false); err != nil {
+			return err
+		}
+		return f.Files.Mkdir("dest", 0755)
+	}
+	return nil
+}
+
+func TestCopyDetectsDestinationReplacement(t *testing.T) {
+	for _, after := range []string{"dest", "dest/child", "dest/child/last"} {
+		t.Run(after, func(t *testing.T) {
+			x := setup(t)
+			if e := os.MkdirAll(filepath.Join(x.data, "src/child"), 0755); e != nil {
+				t.Fatal(e)
+			}
+			put(t, x.r, "src/child/last", "data", domain.WriteOptions{})
+			x.r.Files = replacePublishedDir{x.files, after}
+			_, err := x.r.Copy(ctx, "src", "dest", true)
+			var partial *domain.PartialError
+			if !errors.As(err, &partial) || partial.Completed != 1+strings.Count(after, "/") || !errors.Is(err, domain.ErrConflict) {
+				t.Fatal(err, partial)
+			}
+			if files, e := os.ReadDir(filepath.Join(x.data, "dest")); e != nil || len(files) != 0 {
+				t.Fatal(files, e)
+			}
+		})
+	}
+}

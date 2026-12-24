@@ -10,6 +10,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 type ListingOptions struct {
@@ -43,6 +44,15 @@ type traversal struct {
 	entries    int
 }
 
+// Only translate failures resolving a previously observed entry. Invalid
+// input at the original request boundary must still be rejected as such.
+func observedPathError(err error) error {
+	if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) || errors.Is(err, os.ErrInvalid) {
+		return ErrConflict
+	}
+	return err
+}
+
 func (r *Root) samePath(name string, pinned os.FileInfo) error {
 	err := r.checkPath(name, pinned)
 	if errors.Is(err, os.ErrNotExist) {
@@ -56,7 +66,7 @@ func (r *Root) checkPath(name string, pinned os.FileInfo) error {
 	if err == nil && !os.SameFile(now, pinned) {
 		return ErrConflict
 	}
-	return err
+	return observedPathError(err)
 }
 
 func (r *Root) Scan(ctx context.Context, base string, recursive bool, visit func(string, Node) error) error {
@@ -79,6 +89,9 @@ func (r *Root) scan(ctx context.Context, base string, t traversal, visit func(st
 			return ErrLimit
 		}
 		d, err := r.Files.Open(dir, os.O_RDONLY, 0)
+		if err != nil && expected != nil {
+			return observedPathError(err)
+		}
 		if err != nil {
 			return err
 		}
