@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -386,5 +387,26 @@ func TestFailedCreationIsCleanedUp(t *testing.T) {
 	}
 	if matches, e := filepath.Glob(filepath.Join(x.stage, "tus-*")); e != nil || len(matches) != 0 {
 		t.Fatal(matches, e)
+	}
+}
+
+type statUnavailable struct{ domain.Files }
+
+func (statUnavailable) Stat(string) (os.FileInfo, error) { return nil, syscall.EMFILE }
+
+func TestCommitPreparationFailureKeepsUpload(t *testing.T) {
+	x := setup(t)
+	u := staged(t, x.r, "out")
+	x.r.Files = statUnavailable{x.files}
+	_, err := x.r.CommitUpload(u.ID)
+	if !errors.Is(err, syscall.EMFILE) || errors.Is(err, domain.ErrUncertain) {
+		t.Fatal(err)
+	}
+	x.r.Files = x.files
+	if got, e := x.r.Upload(u.ID); e != nil || got.Offset != 3 || x.r.MaintenanceError() != "" {
+		t.Fatal(got, e, x.r.MaintenanceError())
+	}
+	if _, e := x.r.CommitUpload(u.ID); e != nil || read(t, x.r, "out") != "abc" {
+		t.Fatal(e)
 	}
 }

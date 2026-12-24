@@ -172,53 +172,55 @@ func (r *Root) put(ctx context.Context, p string, body io.Reader, o WriteOptions
 			return Node{}, err
 		}
 	}
-	return r.publish(tmp, p, f, o)
+	n, _, err := r.publish(tmp, p, f, o)
+	return n, err
 }
 
 // The caller owns an unpublished inode. No network read or data copy occurs
 // during publication. Rename, not the existence check, enforces no-replace.
-func (r *Root) publish(tmp, p string, f *os.File, o WriteOptions) (Node, error) {
+// The second result distinguishes preparation failures from a lost rename reply.
+func (r *Root) publish(tmp, p string, f *os.File, o WriteOptions) (node Node, renameAttempted bool, err error) {
 	// Flush bulk data before sampling live permissions.
 	if o.Overwrite {
 		if err := r.Files.SyncFile(f); err != nil {
-			return Node{}, err
+			return Node{}, false, err
 		}
 	}
 	parent, err := r.Files.Stat(path.Dir(p))
 	if err != nil {
-		return Node{}, err
+		return Node{}, false, err
 	}
 	st, err := r.Files.Stat(p)
 	exists := err == nil
 	if exists && (!o.Overwrite || !st.Mode().IsRegular()) {
-		return Node{}, ErrPathConflict
+		return Node{}, false, ErrPathConflict
 	}
 	if !exists && !errors.Is(err, os.ErrNotExist) {
-		return Node{}, err
+		return Node{}, false, err
 	}
 	if err = r.preparePublication(p, f, exists, o.Ownership, o.AccessACL); err != nil {
-		return Node{}, err
+		return Node{}, false, err
 	}
 	if err = r.Files.SyncFile(f); err != nil {
-		return Node{}, err
+		return Node{}, false, err
 	}
 	n, err := r.describeFile(p, f)
 	if err != nil {
-		return Node{}, err
+		return Node{}, false, err
 	}
 	if err = r.samePath(path.Dir(p), parent); err != nil {
-		return Node{}, err
+		return Node{}, false, err
 	}
 	if exists {
 		if err = r.samePath(p, st); err != nil {
-			return Node{}, err
+			return Node{}, false, err
 		}
 	}
 	if err = r.Files.Rename(tmp, p, exists); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return Node{}, ErrPathConflict
+			return Node{}, true, ErrPathConflict
 		}
-		return Node{}, err
+		return Node{}, true, err
 	}
-	return n, nil
+	return n, true, nil
 }

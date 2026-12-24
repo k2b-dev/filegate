@@ -402,3 +402,14 @@ func BenchmarkExecutionReadSweep(b *testing.B) {
 		})
 	}
 }
+
+func TestExecutionLostWorkerBeforeRequest(t *testing.T) {
+	_, e := executionFixture(t)
+	if err := e.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-e.done
+	if _, err := e.Stat("."); !errors.Is(err, domain.ErrExecutionInterrupted) {
+		t.Fatal(err)
+	}
+}

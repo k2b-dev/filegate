@@ -666,8 +666,13 @@ func (r *Root) CommitUpload(id string) (Node, error) {
 	if err = r.chown(f, p.CreatorUID, p.CreatorGID); err != nil {
 		return Node{}, err
 	}
-	n, err := r.publish(name, string(p.Path), f, p.Options)
+	n, attempted, err := r.publish(name, string(p.Path), f, p.Options)
 	if err != nil {
+		if !attempted {
+			// Preparation may already have changed the private mode. A second
+			// path lookup can fail for the same reason as preparation.
+			return Node{}, errors.Join(err, f.Chmod(0600))
+		}
 		current, check := r.Files.Stat(name)
 		if errors.Is(check, os.ErrNotExist) {
 			r.uploads.forget(p)

@@ -281,7 +281,11 @@ func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply
 	var reply executionReply
 	if err := sendPacket(e.conn, q, file); err != nil {
 		_ = e.Close()
-		return reply, nil, err
+		if errors.Is(err, domain.ErrLimit) {
+			return reply, nil, err
+		}
+		// SOCK_SEQPACKET sends a whole request or none.
+		return reply, nil, domain.ErrExecutionInterrupted
 	}
 	output, err := e.reader.read(e.conn, &reply)
 	if err != nil {
@@ -290,7 +294,7 @@ func (e *executionFiles) call(q executionRequest, file *os.File) (executionReply
 		case "remove", "rename", "mkdir", "publish", "setACL", "chmod", "chown", "clearACL":
 			return reply, nil, domain.ErrUncertain
 		}
-		return reply, nil, err
+		return reply, nil, domain.ErrExecutionInterrupted
 	}
 	if reply.Error != "" {
 		if output != nil {
