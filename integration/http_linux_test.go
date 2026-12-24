@@ -658,3 +658,34 @@ func TestStreamSlotIndependentOfSortedPages(t *testing.T) {
 		t.Fatal(p.deadline, other.Code, stream.Code)
 	}
 }
+
+func TestHTTP2BodyTimeout(t *testing.T) {
+	x := setup(t)
+	l := adapter.Defaults()
+	l.TransferIdle = 250 * time.Millisecond
+	h, e := adapter.New(x.r, adapter.Options{Token: token, Limits: l})
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := httptest.NewUnstartedServer(h)
+	s.EnableHTTP2 = true
+	s.StartTLS()
+	defer s.Close()
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	local, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, e := http.NewRequestWithContext(local, "PUT", s.URL+"/v1/content?path=stall", reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, e := s.Client().Do(req)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer res.Body.Close()
+	if res.ProtoMajor != 2 || res.StatusCode != 408 {
+		t.Fatal(res.Status, res.Proto)
+	}
+}

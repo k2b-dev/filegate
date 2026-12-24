@@ -143,6 +143,36 @@ try {
     });
     if (attempts !== 2) throw Error("unexpected renewal count");
   }, { old: rotated.url, fresh: renewed.url });
+  // Exhaust network retries before the first 401. The renewed link points
+  // at the same completed private upload, so no additional PATCH is needed.
+  for (const failures of [0, 3]) {
+    let remaining = failures;
+    await page.route(rotated.url, (route) =>
+      remaining-- > 0 ? route.abort("failed") : route.continue(),
+    );
+    await page.evaluate(async ({ old, fresh, failures }) => {
+      const { resume, sourceOf, TransferError } = await import("/browser.js");
+      const file = new Blob(["abc"]);
+      for (const denied of [false, true]) {
+        let renewals = 0;
+        try {
+          await resume(old, file, {
+            source: sourceOf(file),
+            retryDelaysMs: Array(failures).fill(0),
+            renew: async () => {
+              if (++renewals > 1) throw Error("unbounded renewal");
+              return denied ? old : fresh;
+            },
+          });
+          if (denied) throw Error("accepted invalid link");
+        } catch (e) {
+          if (!denied || !(e instanceof TransferError) || e.status !== 401) throw e;
+        }
+        if (renewals !== 1) throw Error("missing renewal");
+      }
+    }, { old: rotated.url, fresh: renewed.url, failures });
+    await page.unroute(rotated.url);
+  }
   await next.commit(rotated.id);
   assert.equal(await (await next.read("rotated")).text(), "abc");
   console.log(

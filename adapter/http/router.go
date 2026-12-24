@@ -157,7 +157,7 @@ func classify(err error) failure {
 		return failure{507, "insufficient_storage"}
 	case errors.Is(err, context.Canceled):
 		return failure{503, "interrupted"}
-	case os.IsTimeout(err), errors.Is(err, context.DeadlineExceeded):
+	case os.IsTimeout(err), errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 		return failure{408, "timeout"}
 	}
 	return failure{500, "internal_error"}

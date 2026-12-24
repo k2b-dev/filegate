@@ -125,3 +125,33 @@ func TestEarlyResponseFencesProgress(t *testing.T) {
 		t.Fatal(n, e)
 	}
 }
+
+func TestRenewalAfterExhaustedTransportBudget(t *testing.T) {
+	for _, n := range []int{0, 3} {
+		for _, denied := range []bool{false, true} {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if int(calls.Add(1)) <= n {
+					w.WriteHeader(503)
+					return
+				}
+				if denied || r.URL.Path == "/old" {
+					w.WriteHeader(401)
+					return
+				}
+				w.Header().Set("Tus-Resumable", "1.0.0")
+				w.Header().Set("Upload-Offset", "0")
+				w.Header().Set("Upload-Length", "0")
+			}))
+			renewals := 0
+			err := Resume(context.Background(), server.URL+"/old", strings.NewReader(""), 0, TransferOptions{
+				RetryDelays: make([]time.Duration, n),
+				Renew:       func(context.Context) (string, error) { renewals++; return server.URL + "/fresh", nil },
+			})
+			server.Close()
+			if renewals != 1 || (err != nil) != denied || int(calls.Load()) != n+2 {
+				t.Fatal(n, denied, renewals, err, calls.Load())
+			}
+		}
+	}
+}

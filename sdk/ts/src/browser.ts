@@ -143,6 +143,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
 
   let confirmed = -1;
   let attempts = 0;
+  let renewed = false;
   let probe = true;
   for (;;) {
     options.signal?.throwIfAborted();
@@ -164,7 +165,10 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
         throw new Error("Invalid tus response");
       if (confirmed < 0 && offset > 0 && !original)
         throw new Error("Confirm the original file before resuming");
-      if (offset > confirmed) attempts = 0;
+      if (offset > confirmed) {
+        attempts = 0;
+        renewed = false;
+      }
       confirmed = offset;
       options.progress?.(confirmed, confirmed);
       if (confirmed === file.size) return;
@@ -172,10 +176,10 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
       continue;
     }
     let failure: TransferError | undefined = new TransferError(status, retryAfter(result.header("Retry-After")));
-    while (status === 401 && options.renew && attempts < retry.length) {
-      const ms = retry[attempts++];
+    while (status === 401 && options.renew && !renewed) {
       try {
         url = await renewLink(options.renew, options.signal);
+        renewed = true;
         failure = undefined;
         break;
       } catch (error) {
@@ -186,7 +190,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
           failure = new TransferError(0);
         else throw error;
         if (!failure.retryable || attempts >= retry.length || failure.retryAfterMs > 2147483647) throw failure;
-        await pause(Math.max(ms, failure.retryAfterMs), options.signal);
+        await pause(Math.max(retry[attempts++], failure.retryAfterMs), options.signal);
       }
     }
     if (failure) {

@@ -58,7 +58,11 @@ byte equality. The helper requires `ConfirmSource` when the first HEAD finds
 existing progress. `Progress(sent, confirmed)` distinguishes local reads from
 confirmed bytes. Cancel through the context. Options include `HTTP`,
 `ChunkSize` (8 MiB), `Timeout` (5 minutes of inactivity) and `RetryDelays`
-(1, 2 and 5 seconds). An empty slice disables retries.
+(1, 2 and 5 seconds). An empty slice disables transport retries. Even with an exhausted budget,
+the first 401 allows one renewal per confirmed offset. Another 401 without
+progress stops the helper. Bound the duration of `ReadAt` and `Progress`
+yourself. To prevent late callbacks, cancellation waits for any in-flight
+source read or callback to return.
 
 A nil result means the bytes have transferred. Only a successful
 `client.Commit(ctx, id)` confirms publication. Handle a lost response as

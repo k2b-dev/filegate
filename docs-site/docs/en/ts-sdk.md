@@ -63,5 +63,8 @@ The browser module exports `TransferError` with `status`, `retryable` and
 `retryAfterMs`. Status zero indicates a transport failure. `FilegateError` also
 exposes `retryAfterMs`. Forward the optional signal from `renew(signal)` to
 your authorization request. Throw a typed HTTP error for a rejection.
-Temporary errors and network failures share the configured retry budget.
+The first 401 allows one renewal per confirmed offset even with an empty
+retry budget. Renewing a link does not reset that budget. Temporary renewal
+errors and network failures share it. Apply your own deadline to the
+authorization request. The transfer idle timeout covers XHR only.
 Cancellation stops the helper even if the renewal callback is still pending.
