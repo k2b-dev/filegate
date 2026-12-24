@@ -77,7 +77,13 @@ function request(url: string, offset: number, chunk: Blob | undefined, idle: num
     };
     xhr.upload.onprogress = (event) => {
       reset();
-      options.progress?.(offset + event.loaded, offset);
+      try {
+        options.progress?.(offset + event.loaded, offset);
+      } catch (error) {
+        finish();
+        reject(error);
+        xhr.abort();
+      }
     };
     xhr.onload = () => {
       finish();
@@ -144,6 +150,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
   let confirmed = -1;
   let attempts = 0;
   let renewed = false;
+  let accepted = false;
   let probe = true;
   for (;;) {
     options.signal?.throwIfAborted();
@@ -169,6 +176,7 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
         attempts = 0;
         renewed = false;
       }
+      accepted = true;
       confirmed = offset;
       options.progress?.(confirmed, confirmed);
       if (confirmed === file.size) return;
@@ -176,10 +184,17 @@ export async function resume(url: string, file: Blob, options: ResumeOptions = {
       continue;
     }
     let failure: TransferError | undefined = new TransferError(status, retryAfter(result.header("Retry-After")));
+    // A replacement that worked can expire again. A rejected one is final.
+    if (status === 401 && options.renew && renewed && accepted && attempts < retry.length) {
+      if (failure.retryAfterMs > 2147483647) throw failure;
+      await pause(Math.max(retry[attempts++], failure.retryAfterMs), options.signal);
+      renewed = false;
+    }
     while (status === 401 && options.renew && !renewed) {
       try {
         url = await renewLink(options.renew, options.signal);
         renewed = true;
+        accepted = false;
         failure = undefined;
         break;
       } catch (error) {

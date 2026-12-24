@@ -51,6 +51,47 @@ try {
     ["6", 206, "bcd"],
   );
 
+  // A renewed URL can work for HEAD, then expire during another stalled PATCH.
+  let patches = 0;
+  await page.route(origin + "/retry/*", async (route) => {
+    const req = route.request();
+    if (!req.url().endsWith("/" + patches)) return route.fulfill({ status: 401 });
+    const headers = { "Tus-Resumable": "1.0.0", "Upload-Length": "1" };
+    if (req.method() === "HEAD")
+      return route.fulfill({ status: 200, headers: { ...headers, "Upload-Offset": "0" } });
+    if (++patches < 3) return route.fulfill({ status: 408 });
+    return route.fulfill({ status: 204, headers: { ...headers, "Upload-Offset": "1" } });
+  });
+  assert.equal(await page.evaluate(async () => {
+    const { resume } = await import("/browser.js");
+    let renewals = 0;
+    await resume("/retry/0", new Blob(["x"]), {
+      retryDelaysMs: [0, 0, 0],
+      renew: async () => "/retry/" + ++renewals,
+    });
+    return renewals;
+  }), 2);
+  assert.equal(patches, 3);
+
+  const callbackUpload = await files.createUpload("callback", 1024);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.evaluate(async (url) => {
+    const { resume } = await import("/browser.js");
+    const failure = Error("progress callback");
+    try {
+      await resume(url, new Blob([new Uint8Array(1024)]), {
+        progress(sent, confirmed) {
+          if (sent > confirmed) throw failure;
+        },
+      });
+      throw Error("missing rejection");
+    } catch (e) {
+      if (e !== failure) throw e;
+    }
+  }, callbackUpload.url);
+  assert.deepEqual(errors, []);
+
   const upload = await files.createUpload("shared/big", 10);
   const run = (url, interrupt) =>
     page.evaluate(

@@ -155,3 +155,36 @@ func TestRenewalAfterExhaustedTransportBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestRenewalAfterRepeatedExpiryAtSameOffset(t *testing.T) {
+	for _, budget := range []int{2, 3} {
+		var patches atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != fmt.Sprint("/", patches.Load()) {
+				w.WriteHeader(401)
+				return
+			}
+			w.Header().Set("Tus-Resumable", "1.0.0")
+			if r.Method == "HEAD" {
+				w.Header().Set("Upload-Offset", "0")
+				w.Header().Set("Upload-Length", "1")
+				return
+			}
+			if patches.Add(1) < 3 {
+				w.WriteHeader(408)
+				return
+			}
+			w.Header().Set("Upload-Offset", "1")
+			w.WriteHeader(204)
+		}))
+		renewals := 0
+		err := Resume(context.Background(), server.URL+"/0", strings.NewReader("x"), 1, TransferOptions{
+			RetryDelays: make([]time.Duration, budget),
+			Renew:       func(context.Context) (string, error) { renewals++; return fmt.Sprint(server.URL, "/", renewals), nil },
+		})
+		server.Close()
+		if patches.Load() != int32(budget) || renewals != budget-1 || (err == nil) != (budget == 3) {
+			t.Fatal(budget, patches.Load(), renewals, err)
+		}
+	}
+}

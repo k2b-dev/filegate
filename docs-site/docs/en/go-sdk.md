@@ -59,8 +59,9 @@ existing progress. `Progress(sent, confirmed)` distinguishes local reads from
 confirmed bytes. Cancel through the context. Options include `HTTP`,
 `ChunkSize` (8 MiB), `Timeout` (5 minutes of inactivity) and `RetryDelays`
 (1, 2 and 5 seconds). An empty slice disables transport retries. Even with an exhausted budget,
-the first 401 allows one renewal per confirmed offset. Another 401 without
-progress stops the helper. Bound the duration of `ReadAt` and `Progress`
+the first 401 allows one renewal per confirmed offset. If an accepted link
+expires again at that offset, each additional renewal costs a retry. A
+replacement rejected immediately stops the helper. Bound the duration of `ReadAt` and `Progress`
 yourself. To prevent late callbacks, cancellation waits for any in-flight
 source read or callback to return.
 

@@ -144,7 +144,7 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 	client := transport(o.HTTP)
 	offset, confirmed := int64(-1), int64(-1)
 	attempts := 0
-	renewed := false
+	renewed, accepted := false, false
 	for {
 		length := int64(0)
 		if offset >= 0 {
@@ -186,6 +186,7 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 				attempts = 0
 				renewed = false
 			}
+			accepted = true
 			confirmed, offset = next, next
 			if o.Progress != nil {
 				o.Progress(next, next)
@@ -196,15 +197,22 @@ func Resume(ctx context.Context, link string, data io.ReaderAt, size int64, o Tr
 			continue
 		}
 		failure := transferFailure(status, retryAfter(res))
-		// Authentication can expire while transport retries are exhausted.
-		// Allow one new grant per confirmed offset, including with retries disabled.
+		// First renewal is free. A grant that worked can expire during
+		// another stalled chunk. Never loop on a rejected replacement.
+		if status == 401 && o.Renew != nil && renewed && accepted && attempts < len(o.RetryDelays) {
+			if err := waitRetry(ctx, max(o.RetryDelays[attempts], failure.RetryAfter)); err != nil {
+				return err
+			}
+			attempts++
+			renewed = false
+		}
 		for status == 401 && o.Renew != nil && !renewed {
 			fresh, e := o.Renew(ctx)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if e == nil {
-				renewed = true
+				renewed, accepted = true, false
 				link = fresh
 				failure = nil
 				break
