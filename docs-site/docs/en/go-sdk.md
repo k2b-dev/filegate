@@ -7,8 +7,13 @@ description: Read files and resume from a seekable source with context cancellat
 
 # Go client
 
-Import `github.com/k2b-dev/filegate/v8/sdk/filegate`. Use a local module
-replacement pointing at the checkout while v8 is in development.
+Add the v8 client to your Go module.
+
+```sh
+go get github.com/k2b-dev/filegate/v8/sdk/filegate@v8.0.0
+```
+
+Import `github.com/k2b-dev/filegate/v8/sdk/filegate` in your backend.
 
 ```go
 client, err := filegate.New("http://127.0.0.1:8080", token, nil)

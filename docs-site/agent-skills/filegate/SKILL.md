@@ -5,9 +5,9 @@ description: Integrate or operate the single-directory Filegate Linux gateway wi
 
 # Filegate
 
-Check the installed major first. These instructions describe the v8 development
-contract. A v7 installation requires its matching documentation. The HTTP
-prefix alone does not identify a compatible service.
+Check `filegate version` first. These instructions cover Filegate v8.
+Use matching clients and documentation for a v7 installation. Both versions
+use the HTTP prefix `/v1`.
 
 ## Connect a backend
 
